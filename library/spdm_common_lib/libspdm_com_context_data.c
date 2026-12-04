@@ -582,6 +582,20 @@ libspdm_return_t libspdm_set_data(void *spdm_context, libspdm_data_type_t data_t
         }
         context->local_context.local_supported_slot_mask = *(const uint8_t *)data;
         break;
+    case LIBSPDM_DATA_LOCAL_SIGNING_DISABLED_SLOT_MASK:
+        if ((parameter->location != LIBSPDM_DATA_LOCATION_LOCAL) ||
+            (data_size != sizeof(uint8_t))) {
+            return LIBSPDM_STATUS_INVALID_PARAMETER;
+        }
+        context->local_context.local_signing_disabled_slot_mask = *(const uint8_t *)data;
+        break;
+    case LIBSPDM_DATA_LOCAL_TPM_QUOTE_SUPPORT:
+        if ((parameter->location != LIBSPDM_DATA_LOCATION_LOCAL) ||
+            (data_size != sizeof(uint8_t))) {
+            return LIBSPDM_STATUS_INVALID_PARAMETER;
+        }
+        context->local_context.local_tpm_quote_support = *(const uint8_t *)data;
+        break;
     case LIBSPDM_DATA_LOCAL_KEY_PAIR_ID:
         if (parameter->location != LIBSPDM_DATA_LOCATION_LOCAL) {
             return LIBSPDM_STATUS_INVALID_PARAMETER;
@@ -3115,6 +3129,7 @@ void libspdm_reset_context(void *spdm_context)
 #endif /* LIBSPDM_ENABLE_CAPABILITY_CHUNK_CAP */
     context->connection_info.multi_key_conn_req = false;
     context->connection_info.multi_key_conn_rsp = false;
+    context->connection_info.responder_multi_key_asym_mask = 0;
     context->connection_info.peer_provisioned_slot_mask = 0;
     context->connection_info.peer_supported_slot_mask = 0;
     libspdm_zero_mem(context->connection_info.peer_key_pair_id,

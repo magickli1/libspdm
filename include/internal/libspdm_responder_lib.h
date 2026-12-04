@@ -12,6 +12,13 @@
 #include "internal/libspdm_common_lib.h"
 #include "hal/library/responder/watchdoglib.h"
 
+static inline bool libspdm_responder_slot_signing_disabled(const libspdm_context_t *spdm_context,
+                                                           uint8_t slot_id)
+{
+    return (slot_id < SPDM_MAX_SLOT_COUNT) &&
+           ((spdm_context->local_context.local_signing_disabled_slot_mask & (1u << slot_id)) != 0);
+}
+
 /**
  * Process the SPDM request and return the response.
  *

@@ -116,6 +116,8 @@ typedef struct {
     const void *local_cert_chain_provision[SPDM_MAX_SLOT_COUNT];
     size_t local_cert_chain_provision_size[SPDM_MAX_SLOT_COUNT];
     uint8_t local_supported_slot_mask;
+    uint8_t local_signing_disabled_slot_mask;
+    uint8_t local_tpm_quote_support;
     uint8_t cert_slot_reset_mask;
     spdm_key_pair_id_t local_key_pair_id[SPDM_MAX_SLOT_COUNT];
     spdm_certificate_info_t local_cert_info[SPDM_MAX_SLOT_COUNT];
@@ -171,6 +173,7 @@ typedef struct {
     /* multi-key negotiated result */
     bool multi_key_conn_req;
     bool multi_key_conn_rsp;
+    uint32_t responder_multi_key_asym_mask;
 
     /* Sticky: set once a non-GET_DIGESTS request is processed after NEGOTIATED. A DIGESTS is added
      * to message_d only when this is false (DIGESTS immediately follows the VCA). */
@@ -590,6 +593,14 @@ typedef struct {
 
 #define LIBSPDM_CONTEXT_STRUCT_VERSION 0x3
 
+#if LIBSPDM_ENABLE_CAPABILITY_MEAS_CAP
+typedef struct {
+    void *buffer;
+    size_t capacity;
+    size_t size;
+} libspdm_measurement_opaque_output_t;
+#endif
+
 typedef struct {
     uint32_t version;
 
@@ -625,6 +636,11 @@ typedef struct {
     void *receiver_buffer;
     size_t receiver_buffer_size;
 
+#if LIBSPDM_ENABLE_CAPABILITY_MEAS_CAP
+    /* Optional request-owned output, valid during measurement collection. */
+    libspdm_measurement_opaque_output_t *measurement_opaque_output;
+#endif
+
     /* Cache session_id in this spdm_message, only valid for secured message. */
     uint32_t last_spdm_request_session_id;
     bool last_spdm_request_session_id_valid;
@@ -648,6 +664,7 @@ typedef struct {
     /* Register spdm_connection_state_callback function (responder only)
      * Register can know the connection state such as negotiated. */
     void *spdm_connection_state_callback;
+    uint32_t (*responder_multi_key_asym_callback)(void *spdm_context);
 
     /* Register libspdm_key_update_callback function (responder only)
      * Register can know when session keys are updated during KEY_UPDATE operations. */

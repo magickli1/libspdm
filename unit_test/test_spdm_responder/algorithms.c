@@ -3523,6 +3523,96 @@ static void rsp_algorithms_case40(void **state)
                      SPDM_ALGORITHMS);
 }
 
+static uint32_t m_multi_key_available_asym;
+
+static uint32_t rsp_algorithms_available_multi_key_asym(void *spdm_context)
+{
+    (void)spdm_context;
+    return m_multi_key_available_asym;
+}
+
+static void rsp_algorithms_case41(void **state)
+{
+    const struct {
+        bool available_at_capabilities;
+        bool available_at_algorithms;
+        bool request_multi_key;
+        bool succeeds;
+    } cases[] = {
+        {true, false, false, true},
+        {true, true, true, true},
+        {true, false, true, false},
+        {false, true, true, false},
+        {false, false, false, true},
+    };
+    libspdm_test_context_t *test_context = *state;
+    libspdm_context_t *context = test_context->spdm_context;
+    spdm_get_capabilities_request_t capabilities_request = {0};
+    spdm_negotiate_algorithms_request_t algorithms_request = {0};
+    uint8_t response[LIBSPDM_MAX_SPDM_MSG_SIZE];
+
+    capabilities_request.header.spdm_version = SPDM_MESSAGE_VERSION_13;
+    capabilities_request.header.request_response_code = SPDM_GET_CAPABILITIES;
+    capabilities_request.flags = SPDM_GET_CAPABILITIES_REQUEST_FLAGS_CERT_CAP |
+                                 SPDM_GET_CAPABILITIES_REQUEST_FLAGS_CHAL_CAP;
+    capabilities_request.data_transfer_size = LIBSPDM_MAX_SPDM_MSG_SIZE;
+    capabilities_request.max_spdm_msg_size = LIBSPDM_MAX_SPDM_MSG_SIZE;
+    algorithms_request.header.spdm_version = SPDM_MESSAGE_VERSION_13;
+    algorithms_request.header.request_response_code = SPDM_NEGOTIATE_ALGORITHMS;
+    algorithms_request.length = sizeof(algorithms_request);
+    algorithms_request.base_hash_algo = m_libspdm_use_hash_algo;
+    algorithms_request.base_asym_algo = m_libspdm_use_asym_algo;
+
+    context->local_context.algorithm.base_asym_algo = m_libspdm_use_asym_algo;
+    context->local_context.algorithm.base_hash_algo = m_libspdm_use_hash_algo;
+    context->local_context.capability.flags = SPDM_GET_CAPABILITIES_RESPONSE_FLAGS_CERT_CAP |
+                                              SPDM_GET_CAPABILITIES_RESPONSE_FLAGS_MULTI_KEY_CAP_NEG;
+    libspdm_register_multi_key_asym_callback_func(context, rsp_algorithms_available_multi_key_asym);
+
+    for (size_t index = 0; index < LIBSPDM_ARRAY_SIZE(cases); index++) {
+        size_t response_size = sizeof(response);
+        spdm_capabilities_response_t *capabilities_response = (void *)response;
+        spdm_algorithms_response_t *algorithms_response = (void *)response;
+
+        libspdm_reset_message_a(context);
+        libspdm_zero_mem(&context->connection_info.algorithm,
+                         sizeof(context->connection_info.algorithm));
+        context->connection_info.version = SPDM_MESSAGE_VERSION_13 <<
+                                           SPDM_VERSION_NUMBER_SHIFT_BIT;
+        context->connection_info.connection_state = LIBSPDM_CONNECTION_STATE_AFTER_VERSION;
+        m_multi_key_available_asym = cases[index].available_at_capabilities ?
+                                     m_libspdm_use_asym_algo : 0;
+        assert_int_equal(libspdm_get_response_capabilities(context, sizeof(capabilities_request),
+                                                           &capabilities_request, &response_size,
+                                                           response), LIBSPDM_STATUS_SUCCESS);
+        assert_int_equal(capabilities_response->header.request_response_code, SPDM_CAPABILITIES);
+        assert_int_equal(capabilities_response->flags &
+                         SPDM_GET_CAPABILITIES_RESPONSE_FLAGS_MULTI_KEY_CAP,
+                         cases[index].available_at_capabilities ?
+                         SPDM_GET_CAPABILITIES_RESPONSE_FLAGS_MULTI_KEY_CAP_NEG : 0);
+
+        m_multi_key_available_asym = cases[index].available_at_algorithms ?
+                                     m_libspdm_use_asym_algo : 0;
+        algorithms_request.other_params_support = cases[index].request_multi_key ?
+                                                  SPDM_ALGORITHMS_MULTI_KEY_CONN : 0;
+        response_size = sizeof(response);
+        assert_int_equal(libspdm_get_response_algorithms(context, sizeof(algorithms_request),
+                                                         &algorithms_request, &response_size,
+                                                         response), LIBSPDM_STATUS_SUCCESS);
+        if (cases[index].succeeds) {
+            assert_int_equal(algorithms_response->header.request_response_code, SPDM_ALGORITHMS);
+            assert_int_equal(algorithms_response->base_asym_sel, m_libspdm_use_asym_algo);
+            assert_int_equal(context->connection_info.multi_key_conn_rsp,
+                             cases[index].request_multi_key);
+        } else {
+            assert_int_equal(algorithms_response->header.request_response_code, SPDM_ERROR);
+            assert_int_equal(algorithms_response->header.param1, SPDM_ERROR_CODE_INVALID_REQUEST);
+        }
+    }
+
+    libspdm_register_multi_key_asym_callback_func(context, NULL);
+}
+
 int libspdm_rsp_algorithms_test(void)
 {
     const struct CMUnitTest test_cases[] = {
@@ -3601,6 +3691,7 @@ int libspdm_rsp_algorithms_test(void)
         cmocka_unit_test(rsp_algorithms_case39),
         /* EP_INFO_CAP_SIG needs a hash and a signing algorithm */
         cmocka_unit_test(rsp_algorithms_case40),
+        cmocka_unit_test(rsp_algorithms_case41),
     };
 
     m_libspdm_negotiate_algorithms_request1.base_asym_algo = m_libspdm_use_asym_algo;

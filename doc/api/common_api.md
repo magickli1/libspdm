@@ -390,6 +390,22 @@ Enumeration value used for the `libspdm_set_data` and/or `libspdm_get_data` func
 
 ### Values that can only be `set`.
 
+- `LIBSPDM_DATA_LOCAL_SIGNING_DISABLED_SLOT_MASK`
+    - A `uint8_t` bitmask of Responder certificate slots reserved for non-transcript-signing
+      uses (for example IAK). The default is zero.
+    - Masked slots are rejected for CHALLENGE_AUTH, signed MEASUREMENTS, KEY_EXCHANGE, and
+      signed ENDPOINT_INFO across SPDM versions. Certificates in those slots remain readable
+      via GET_CERTIFICATE.
+    - `LIBSPDM_DATA_LOCATION_LOCAL`
+- `LIBSPDM_DATA_LOCAL_TPM_QUOTE_SUPPORT`
+    - A `uint8_t` flag, zero by default. Non-zero opts into TPM Quote OpaqueData for signed PCR
+      measurements on a multi-key connection with OpaqueDataFmt1 and at least two usable
+      Responder authentication keys of the same algorithm. The IAK is dedicated to Quote signing.
+    - With the Quote profile active, the IAK slot must have a provisioned certificate chain, a
+      non-zero KeyPairID, `GenericCert` and `StandardsKeyUse` metadata, and the supported and
+      signing-disabled bits set. Signed PCR collection fails if this setup is incomplete or the
+      restricted IAK is unavailable.
+    - `LIBSPDM_DATA_LOCATION_LOCAL`
 - `LIBSPDM_DATA_SECURED_MESSAGE_VERSION`
     - The SPDM secured message (DSP0277) version(s) (1.0/1.1/1.2) of the local endpoint. These are
       communicated through the opaque data fields in `KEY_EXCHANGE / KEY_EXCHANGE_RSP` or

@@ -188,6 +188,21 @@ void libspdm_register_connection_state_callback_func(
     libspdm_connection_state_callback_func spdm_connection_state_callback);
 
 /**
+ * Return the mask of responder BaseAsymAlgo values available for multi-key
+ * authentication with each configured base hash. Return zero when unavailable.
+ * The responder queries the callback during CAPABILITIES and again during
+ * multi-key algorithm negotiation.
+ **/
+typedef uint32_t (*libspdm_multi_key_asym_callback_func)(void *spdm_context);
+
+/**
+ * Restrict responder multi-key connections to the classical algorithms supplied
+ * by the callback. Pass NULL to use the configured algorithm masks.
+ **/
+void libspdm_register_multi_key_asym_callback_func(
+    void *spdm_context, libspdm_multi_key_asym_callback_func multi_key_asym_callback);
+
+/**
  * Notify the key update operation to an SPDM context registrant.
  *
  * @param  spdm_context           A pointer to the SPDM context.

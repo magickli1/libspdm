@@ -78,11 +78,88 @@ static void rsp_digests_case1(void **state)
 }
 
 /**
- * Test 2:
- * Expected Behavior:
+ * Test 2: without multi-key CertInfo/KeyUsage, DIGESTS omits signing-disabled slots
+ * Expected Behavior: disabled slots are hidden; no visible slots returns an error
  **/
 static void rsp_digests_case2(void **state)
 {
+    libspdm_return_t status;
+    libspdm_test_context_t *spdm_test_context;
+    libspdm_context_t *spdm_context;
+    size_t response_size;
+    size_t hash_size;
+    uint8_t response[LIBSPDM_MAX_SPDM_MSG_SIZE];
+    spdm_digest_response_t *spdm_response;
+    libspdm_data_parameter_t parameter;
+    uint8_t disabled_slot_mask;
+
+    spdm_test_context = *state;
+    spdm_context = spdm_test_context->spdm_context;
+    spdm_test_context->case_id = 0x2;
+    spdm_context->connection_info.version = SPDM_MESSAGE_VERSION_10 <<
+                                            SPDM_VERSION_NUMBER_SHIFT_BIT;
+    spdm_context->connection_info.connection_state = LIBSPDM_CONNECTION_STATE_NEGOTIATED;
+    spdm_context->connection_info.multi_key_conn_rsp = false;
+    spdm_context->local_context.capability.flags |= SPDM_GET_CAPABILITIES_RESPONSE_FLAGS_CERT_CAP;
+    spdm_context->connection_info.algorithm.base_hash_algo = m_libspdm_use_hash_algo;
+    hash_size = libspdm_get_hash_size(m_libspdm_use_hash_algo);
+
+    libspdm_set_mem(m_libspdm_local_certificate_chain,
+                    sizeof(m_libspdm_local_certificate_chain),
+                    (uint8_t)(0xFF));
+    spdm_context->local_context.local_cert_chain_provision[0] = m_libspdm_local_certificate_chain;
+    spdm_context->local_context.local_cert_chain_provision_size[0] =
+        sizeof(m_libspdm_local_certificate_chain);
+    spdm_context->local_context.local_cert_chain_provision[1] = m_libspdm_local_certificate_chain;
+    spdm_context->local_context.local_cert_chain_provision_size[1] =
+        sizeof(m_libspdm_local_certificate_chain);
+
+    libspdm_zero_mem(&parameter, sizeof(parameter));
+    parameter.location = LIBSPDM_DATA_LOCATION_LOCAL;
+    disabled_slot_mask = (uint8_t)(1u << 1);
+    assert_int_equal(libspdm_set_data(spdm_context, LIBSPDM_DATA_LOCAL_SIGNING_DISABLED_SLOT_MASK,
+                                      &parameter, &disabled_slot_mask, sizeof(disabled_slot_mask)),
+                     LIBSPDM_STATUS_SUCCESS);
+
+    response_size = sizeof(response);
+    status = libspdm_get_response_digests(spdm_context,
+                                          m_libspdm_get_digests_request1_size,
+                                          &m_libspdm_get_digests_request1,
+                                          &response_size, response);
+    assert_int_equal(status, LIBSPDM_STATUS_SUCCESS);
+    assert_int_equal(response_size, sizeof(spdm_digest_response_t) + hash_size);
+    spdm_response = (void *)response;
+    assert_int_equal(spdm_response->header.request_response_code, SPDM_DIGESTS);
+    assert_int_equal(spdm_response->header.param2, 1 << 0);
+
+    disabled_slot_mask = (uint8_t)((1u << 0) | (1u << 1));
+    assert_int_equal(libspdm_set_data(spdm_context, LIBSPDM_DATA_LOCAL_SIGNING_DISABLED_SLOT_MASK,
+                                      &parameter, &disabled_slot_mask, sizeof(disabled_slot_mask)),
+                     LIBSPDM_STATUS_SUCCESS);
+    response_size = sizeof(response);
+    status = libspdm_get_response_digests(spdm_context,
+                                          m_libspdm_get_digests_request1_size,
+                                          &m_libspdm_get_digests_request1,
+                                          &response_size, response);
+    assert_int_equal(status, LIBSPDM_STATUS_SUCCESS);
+    assert_int_equal(response_size, sizeof(spdm_error_response_t));
+    assert_int_equal(spdm_response->header.request_response_code, SPDM_ERROR);
+    assert_int_equal(spdm_response->header.param1, SPDM_ERROR_CODE_UNSPECIFIED);
+
+    disabled_slot_mask = 0;
+    assert_int_equal(libspdm_set_data(spdm_context, LIBSPDM_DATA_LOCAL_SIGNING_DISABLED_SLOT_MASK,
+                                      &parameter, &disabled_slot_mask, sizeof(disabled_slot_mask)),
+                     LIBSPDM_STATUS_SUCCESS);
+    response_size = sizeof(response);
+    status = libspdm_get_response_digests(spdm_context,
+                                          m_libspdm_get_digests_request1_size,
+                                          &m_libspdm_get_digests_request1,
+                                          &response_size, response);
+    assert_int_equal(status, LIBSPDM_STATUS_SUCCESS);
+    assert_int_equal(response_size, sizeof(spdm_digest_response_t) + hash_size * 2);
+    spdm_response = (void *)response;
+    assert_int_equal(spdm_response->header.request_response_code, SPDM_DIGESTS);
+    assert_int_equal(spdm_response->header.param2, (1 << 0) | (1 << 1));
 }
 
 /**
@@ -589,7 +666,7 @@ int libspdm_rsp_digests_test(void)
     const struct CMUnitTest test_cases[] = {
         /* Success Case*/
         cmocka_unit_test(rsp_digests_case1),
-        /* Can be populated with new test.*/
+        /* Hide signing-disabled slots without multi-key */
         cmocka_unit_test(rsp_digests_case2),
         /* response_state: SPDM_RESPONSE_STATE_BUSY*/
         cmocka_unit_test(rsp_digests_case3),

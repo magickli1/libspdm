@@ -1055,6 +1055,15 @@ void libspdm_register_connection_state_callback_func(
     context->spdm_connection_state_callback = (void *)spdm_connection_state_callback;
 }
 
+void libspdm_register_multi_key_asym_callback_func(
+    void *spdm_context, libspdm_multi_key_asym_callback_func multi_key_asym_callback)
+{
+    libspdm_context_t *context = spdm_context;
+
+    LIBSPDM_ASSERT(context != NULL);
+    context->responder_multi_key_asym_callback = multi_key_asym_callback;
+}
+
 void libspdm_register_key_update_callback_func(
     void *spdm_context, libspdm_key_update_callback_func spdm_key_update_callback)
 {
