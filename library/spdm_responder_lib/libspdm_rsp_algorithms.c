@@ -736,9 +736,24 @@ libspdm_return_t libspdm_get_response_algorithms(libspdm_context_t *spdm_context
         spdm_context->local_context.algorithm.measurement_hash_algo,
         spdm_context->connection_info.algorithm.measurement_hash_algo);
 
+    uint32_t local_base_asym = spdm_context->local_context.algorithm.base_asym_algo;
+    bool restrict_rsp_asym = (spdm_context->responder_multi_key_asym_callback != NULL) &&
+                             ((spdm_context->connection_info.algorithm.other_params_support &
+                               SPDM_ALGORITHMS_MULTI_KEY_CONN) != 0);
+    if (restrict_rsp_asym) {
+        local_base_asym &= spdm_context->connection_info.responder_multi_key_asym_mask;
+        if (local_base_asym != 0) {
+            local_base_asym &= spdm_context->responder_multi_key_asym_callback(spdm_context);
+        }
+        if ((local_base_asym & spdm_context->connection_info.algorithm.base_asym_algo) == 0) {
+            return libspdm_generate_error_response(
+                spdm_context, SPDM_ERROR_CODE_INVALID_REQUEST, 0, response_size, response);
+        }
+    }
+
     spdm_response->base_asym_sel = libspdm_prioritize_algorithm(
         asym_priority_table, LIBSPDM_ARRAY_SIZE(asym_priority_table),
-        spdm_context->local_context.algorithm.base_asym_algo,
+        local_base_asym,
         spdm_context->connection_info.algorithm.base_asym_algo);
 
     spdm_response->base_hash_sel = libspdm_prioritize_algorithm(
@@ -746,7 +761,7 @@ libspdm_return_t libspdm_get_response_algorithms(libspdm_context_t *spdm_context
         spdm_context->local_context.algorithm.base_hash_algo,
         spdm_context->connection_info.algorithm.base_hash_algo);
 
-    if (spdm_request->header.spdm_version >= SPDM_MESSAGE_VERSION_14) {
+    if ((spdm_request->header.spdm_version >= SPDM_MESSAGE_VERSION_14) && !restrict_rsp_asym) {
         spdm_response->pqc_asym_sel = libspdm_prioritize_algorithm(
             pqc_asym_priority_table, LIBSPDM_ARRAY_SIZE(pqc_asym_priority_table),
             spdm_context->local_context.algorithm.pqc_asym_algo,
@@ -1080,7 +1095,9 @@ libspdm_return_t libspdm_get_response_algorithms(libspdm_context_t *spdm_context
         if (spdm_request->header.spdm_version >= SPDM_MESSAGE_VERSION_13) {
             if ((spdm_context->connection_info.algorithm.other_params_support &
                  SPDM_ALGORITHMS_MULTI_KEY_CONN) == 0) {
-                if ((spdm_context->local_context.capability.flags &
+                if (((spdm_context->responder_multi_key_asym_callback == NULL) ||
+                     (spdm_context->connection_info.responder_multi_key_asym_mask != 0)) &&
+                    (spdm_context->local_context.capability.flags &
                      SPDM_GET_CAPABILITIES_RESPONSE_FLAGS_MULTI_KEY_CAP) ==
                     SPDM_GET_CAPABILITIES_RESPONSE_FLAGS_MULTI_KEY_CAP_ONLY) {
                     return libspdm_generate_error_response(

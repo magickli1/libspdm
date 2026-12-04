@@ -112,8 +112,9 @@ extern libspdm_return_t libspdm_measurement_collection(
 /**
  * This functions returns the opaque data in a MEASUREMENTS response.
  *
- * It is called immediately after libspdm_measurement_collection() is called and allows the opaque
- * data field to vary based on the GET_MEASUREMENTS request.
+ * It is called after libspdm_measurement_collection() when that collection did not already fill
+ * measurement_opaque_output (for example a TPM Quote). If collection opaque is present, libspdm
+ * skips this callback and uses that opaque alone.
  *
  * When SPDM 1.2 or later is negotiated, libspdm calls this function only if an OpaqueDataFmt was
  * selected, and the opaque data must use that format, which LIBSPDM_DATA_OTHER_PARAMS_SUPPORT

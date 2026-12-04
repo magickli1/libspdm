@@ -68,8 +68,8 @@ extern size_t libspdm_secret_lib_challenge_opaque_data_size;
 /**
  * Test 1: receiving a correct CHALLENGE message from the requester with
  * no opaque data, no measurements, and slot number 0.
- * Expected behavior: the responder accepts the request and produces a valid
- * CHALLENGE_AUTH response message.
+ * Expected behavior: the responder rejects the request while slot 0 is disabled
+ * for signing and produces CHALLENGE_AUTH once signing is enabled.
  **/
 static void rsp_challenge_auth_case1(void **state)
 {
@@ -79,6 +79,8 @@ static void rsp_challenge_auth_case1(void **state)
     size_t response_size;
     uint8_t response[LIBSPDM_MAX_SPDM_MSG_SIZE];
     spdm_challenge_auth_response_t *spdm_response;
+    libspdm_data_parameter_t parameter;
+    uint8_t disabled_slot_mask;
     void *data1;
     size_t data_size1;
 
@@ -112,8 +114,28 @@ static void rsp_challenge_auth_case1(void **state)
         spdm_context->transcript.message_m.max_buffer_size;
 #endif
 
-    response_size = sizeof(response);
     libspdm_get_random_number(SPDM_NONCE_SIZE, m_libspdm_challenge_request1.nonce);
+
+    libspdm_zero_mem(&parameter, sizeof(parameter));
+    parameter.location = LIBSPDM_DATA_LOCATION_LOCAL;
+    disabled_slot_mask = 1;
+    assert_int_equal(libspdm_set_data(spdm_context, LIBSPDM_DATA_LOCAL_SIGNING_DISABLED_SLOT_MASK,
+                                      &parameter, &disabled_slot_mask, sizeof(disabled_slot_mask)),
+                     LIBSPDM_STATUS_SUCCESS);
+    response_size = sizeof(response);
+    status = libspdm_get_response_challenge_auth(
+        spdm_context, m_libspdm_challenge_request1_size,
+        &m_libspdm_challenge_request1, &response_size, response);
+    assert_int_equal(status, LIBSPDM_STATUS_SUCCESS);
+    assert_int_equal(response_size, sizeof(spdm_error_response_t));
+    assert_int_equal(response[1], SPDM_ERROR);
+    assert_int_equal(response[2], SPDM_ERROR_CODE_INVALID_REQUEST);
+
+    disabled_slot_mask = 0;
+    assert_int_equal(libspdm_set_data(spdm_context, LIBSPDM_DATA_LOCAL_SIGNING_DISABLED_SLOT_MASK,
+                                      &parameter, &disabled_slot_mask, sizeof(disabled_slot_mask)),
+                     LIBSPDM_STATUS_SUCCESS);
+    response_size = sizeof(response);
     status = libspdm_get_response_challenge_auth(
         spdm_context, m_libspdm_challenge_request1_size,
         &m_libspdm_challenge_request1, &response_size, response);

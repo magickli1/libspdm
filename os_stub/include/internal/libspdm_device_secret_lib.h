@@ -86,6 +86,8 @@ bool libspdm_read_responder_public_certificate_chain_alias_cert(
     uint32_t base_hash_algo, uint32_t base_asym_algo, void **data,
     size_t *size, void **hash, size_t *hash_size);
 
+/* For LIBSPDM_TPM_IAK_SLOT_ID the leaf algorithm is taken from the IAK certificate,
+ * not from negotiated base_asym_algo (IAK is Quote-only and may differ from BaseAsymAlgo). */
 bool libspdm_read_responder_public_certificate_chain_per_slot(
     uint8_t slot_id, uint32_t base_hash_algo, uint32_t base_asym_algo,
     void **data, size_t *size, void **hash, size_t *hash_size);
@@ -259,6 +261,27 @@ bool libspdm_get_requester_pqc_private_key_from_raw_data(uint32_t req_pqc_asym_a
  * matches. */
 uint8_t libspdm_get_key_pair_id_by_slot(uint32_t base_asym_algo, uint32_t pqc_asym_algo,
                                         uint8_t slot_id);
+#endif
+
+#if LIBSPDM_TPM_SUPPORT
+/* KeyPairID is local to an endpoint, not a certificate SlotID.
+ * A zero base_asym_algo locates only the Quote-only IAK, independent of SPDM negotiation. */
+uint8_t libspdm_tpm_get_key_pair_id_by_slot(bool requester, uint32_t base_asym_algo,
+                                            uint32_t pqc_asym_algo, uint8_t slot_id);
+const void *libspdm_tpm_get_signing_key_handle(bool requester, uint8_t key_pair_id);
+/* True if, after applying desired_assoc_cert_slot_mask to change_index, at least one
+ * non-quote_only key still associates slot 0. Used by SET_KEY_PAIR_INFO under CERT_CAP. */
+bool libspdm_tpm_cert_cap_preserves_slot0(const bool *quote_only, const uint8_t *slots,
+                                          uint8_t count, uint8_t change_index,
+                                          uint8_t desired_assoc_cert_slot_mask);
+/* Count associated Responder authentication keys for the given scheme and hash. */
+uint8_t libspdm_tpm_responder_auth_key_count(uint32_t base_hash_algo, uint32_t base_asym_algo);
+uint8_t libspdm_tpm_get_responder_auth_key_pair_id(uint8_t slot_id, uint32_t base_hash_algo,
+                                                   uint32_t base_asym_algo);
+/* Return a signing KeyPairID only when the SPDM certificate chain matches the slot key. */
+uint8_t libspdm_tpm_get_certified_responder_key_pair_id(uint8_t slot_id, uint32_t base_hash_algo,
+                                                        uint32_t base_asym_algo,
+                                                        const void *chain, size_t chain_size);
 #endif
 
 /* External*/

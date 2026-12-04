@@ -1,6 +1,6 @@
 /**
  *  Copyright Notice:
- *  Copyright 2021-2024 DMTF. All rights reserved.
+ *  Copyright 2021-2026 DMTF. All rights reserved.
  *  License: BSD 3-Clause License. For full text see link: https://github.com/DMTF/libspdm/blob/main/LICENSE.md
  **/
 
@@ -25,6 +25,7 @@ libspdm_return_t libspdm_get_response_digests(libspdm_context_t *spdm_context, s
     libspdm_session_state_t session_state;
     /*total populated slot count*/
     uint8_t slot_count;
+    uint8_t provisioned_slot_mask;
     /*populated slot index*/
     uint8_t slot_index;
     size_t additional_size;
@@ -113,12 +114,31 @@ libspdm_return_t libspdm_get_response_digests(libspdm_context_t *spdm_context, s
     hash_size = libspdm_get_hash_size(
         spdm_context->connection_info.algorithm.base_hash_algo);
 
-    slot_count = libspdm_get_cert_slot_count(spdm_context);
+    /* Without multi-key CertInfo/KeyUsage fields, DIGESTS must only advertise slots that can
+     * produce CHALLENGE_AUTH (DSP0274 DIGESTS slot rules). Signing-disabled evidence slots are
+     * published only on multi-key connections that carry those fields. */
     additional_size = 0;
     if ((spdm_request->header.spdm_version >= SPDM_MESSAGE_VERSION_13) &&
         spdm_context->connection_info.multi_key_conn_rsp) {
         additional_size = sizeof(spdm_key_pair_id_t) + sizeof(spdm_certificate_info_t) +
                           sizeof(spdm_key_usage_bit_mask_t);
+    }
+    slot_count = 0;
+    provisioned_slot_mask = 0;
+    for (index = 0; index < SPDM_MAX_SLOT_COUNT; index++) {
+        if (spdm_context->local_context.local_cert_chain_provision[index] == NULL) {
+            continue;
+        }
+        if ((additional_size == 0) &&
+            libspdm_responder_slot_signing_disabled(spdm_context, (uint8_t)index)) {
+            continue;
+        }
+        provisioned_slot_mask |= (uint8_t)(1u << index);
+        slot_count++;
+    }
+    if (slot_count == 0) {
+        return libspdm_generate_error_response(
+            spdm_context, SPDM_ERROR_CODE_UNSPECIFIED, 0, response_size, response);
     }
     LIBSPDM_ASSERT(*response_size >=
                    sizeof(spdm_digest_response_t) + (hash_size + additional_size) * slot_count);
@@ -129,7 +149,7 @@ libspdm_return_t libspdm_get_response_digests(libspdm_context_t *spdm_context, s
     spdm_response->header.spdm_version = spdm_request->header.spdm_version;
     spdm_response->header.request_response_code = SPDM_DIGESTS;
     spdm_response->header.param1 = 0;
-    spdm_response->header.param2 = 0;
+    spdm_response->header.param2 = provisioned_slot_mask;
 
     if (spdm_request->header.spdm_version >= SPDM_MESSAGE_VERSION_13) {
         spdm_response->header.param1 = spdm_context->local_context.local_supported_slot_mask;
@@ -145,24 +165,22 @@ libspdm_return_t libspdm_get_response_digests(libspdm_context_t *spdm_context, s
 
     slot_index = 0;
     for (index = 0; index < SPDM_MAX_SLOT_COUNT; index++) {
-        if (spdm_context->local_context
-            .local_cert_chain_provision[index] != NULL) {
-            spdm_response->header.param2 |= (1 << index);
-            result = libspdm_generate_cert_chain_hash(spdm_context, index,
-                                                      &digest[hash_size * slot_index]);
-            if ((spdm_request->header.spdm_version >= SPDM_MESSAGE_VERSION_13) &&
-                spdm_context->connection_info.multi_key_conn_rsp) {
-                key_pair_id[slot_index] = spdm_context->local_context.local_key_pair_id[index];
-                cert_info[slot_index] = spdm_context->local_context.local_cert_info[index];
-                key_usage_bit_mask[slot_index] =
-                    spdm_context->local_context.local_key_usage_bit_mask[index];
-            }
-            slot_index++;
-            if (!result) {
-                return libspdm_generate_error_response(
-                    spdm_context, SPDM_ERROR_CODE_UNSPECIFIED,
-                    0, response_size, response);
-            }
+        if ((provisioned_slot_mask & (1u << index)) == 0) {
+            continue;
+        }
+        result = libspdm_generate_cert_chain_hash(spdm_context, index,
+                                                  &digest[hash_size * slot_index]);
+        if (additional_size != 0) {
+            key_pair_id[slot_index] = spdm_context->local_context.local_key_pair_id[index];
+            cert_info[slot_index] = spdm_context->local_context.local_cert_info[index];
+            key_usage_bit_mask[slot_index] =
+                spdm_context->local_context.local_key_usage_bit_mask[index];
+        }
+        slot_index++;
+        if (!result) {
+            return libspdm_generate_error_response(
+                spdm_context, SPDM_ERROR_CODE_UNSPECIFIED,
+                0, response_size, response);
         }
     }
 

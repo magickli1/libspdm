@@ -275,6 +275,16 @@ libspdm_return_t libspdm_get_response_capabilities(libspdm_context_t *spdm_conte
 
     uint32_t response_flags = libspdm_mask_capability_flags(
         spdm_context, false, spdm_context->local_context.capability.flags);
+    uint32_t multi_key_asym_mask = 0;
+
+    if ((spdm_context->responder_multi_key_asym_callback != NULL) &&
+        ((response_flags & SPDM_GET_CAPABILITIES_RESPONSE_FLAGS_MULTI_KEY_CAP) != 0)) {
+        multi_key_asym_mask = spdm_context->responder_multi_key_asym_callback(spdm_context) &
+                              spdm_context->local_context.algorithm.base_asym_algo;
+        if (multi_key_asym_mask == 0) {
+            response_flags &= ~SPDM_GET_CAPABILITIES_RESPONSE_FLAGS_MULTI_KEY_CAP;
+        }
+    }
 
     bool supported_algs_requested =
         (spdm_request->header.spdm_version >= SPDM_MESSAGE_VERSION_13) &&
@@ -488,6 +498,7 @@ libspdm_return_t libspdm_get_response_capabilities(libspdm_context_t *spdm_conte
     }
 
     /* -=[Update State Phase]=- */
+    spdm_context->connection_info.responder_multi_key_asym_mask = multi_key_asym_mask;
     libspdm_set_connection_state(spdm_context, LIBSPDM_CONNECTION_STATE_AFTER_CAPABILITIES);
 
     return LIBSPDM_STATUS_SUCCESS;

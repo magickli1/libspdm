@@ -19,10 +19,10 @@ cmake -B build \
     -DLIBSPDM_TPM_SUPPORT=ON \
     -DLIBSPDM_TPM_REQUESTER_SLOT_IDS="0;1" \
     -DLIBSPDM_TPM_REQUESTER_HANDLES="0x81000011;0x81000011" \
-    -DLIBSPDM_TPM_REQUESTER_CERTCHAINS="0x1500011;0x1500012" \
+    -DLIBSPDM_TPM_REQUESTER_CERTCHAINS="0x1500011;0x1500011" \
     -DLIBSPDM_TPM_RESPONDER_SLOT_IDS="0;1;4" \
     -DLIBSPDM_TPM_RESPONDER_HANDLES="0x81000021;0x81000021;0x81000021" \
-    -DLIBSPDM_TPM_RESPONDER_CERTCHAINS="0x1500021;0x1500022;0x1500024"
+    -DLIBSPDM_TPM_RESPONDER_CERTCHAINS="0x1500021;0x1500021;0x1500021"
 ```
 
 ### Configuration Parameters
@@ -35,16 +35,65 @@ cmake -B build \
 | `LIBSPDM_TPM_RESPONDER_SLOT_IDS` | SPDM responder slot IDs that the following responder handles/certchains map to | Semicolon-separated decimal values, 0..7 |
 | `LIBSPDM_TPM_RESPONDER_HANDLES` | TPM persistent key handles for responder | Semicolon-separated hex values |
 | `LIBSPDM_TPM_RESPONDER_CERTCHAINS` | NV indices for responder certificate chains | Semicolon-separated hex values |
+| `LIBSPDM_TPM_IAK_SLOT_ID` | Responder slot for the restricted IAK certificate chain. The IAK signs TPM2_Quote only, so this slot must not appear in `LIBSPDM_TPM_RESPONDER_SLOT_IDS` | Decimal value, 1..7 (default `5`) |
+| `LIBSPDM_TPM_IAK_HANDLE` | TPM persistent handle of the restricted IAK | Hex value (default `0x81020001`) |
+| `LIBSPDM_TPM_IAK_CERTCHAIN` | NV index of the IAK certificate chain | Hex value (default `0x01C90100`) |
+| `LIBSPDM_TPM_ROOT_CERT` | Sample NV index of the Root CA certificate (DER) used when assembling SPDM chains | Hex value (default `0x1500000`) |
+
+TCG "TPM 2.0 Keys for Device Identity and Attestation" sec. 7.3.2 Table 4 assigns IAK
+certificate chains to NV 0x01C90100-0x01C901FF and IDevID chains to 0x01C90200-0x01C902FF.
+TCG recommends placing the leaf at the first index and requires overflow to continue into subsequent indices.
+The sample script writes one DER leaf each at `0x01C90100` and `0x01C90200`. The sample
+reader reads only that configured NV index, assumes leaf-then-issuer order inside it,
+reverses the certificates, and prepends the Root CA from `LIBSPDM_TPM_ROOT_CERT` (default
+`0x1500000`, equivalent to `0x01500000`; sample-only, not TCG-assigned) before SPDM wrapping.
+When a configured cert-chain index falls outside those TCG ranges, the reader passes the DER
+sequence as stored through to SPDM wrapping.
+
+A Root CA in a received chain does not establish trust. The sample requester init loads the
+provisioned root via the existing responder-root read path from the local TPM backend into
+`LIBSPDM_DATA_PEER_PUBLIC_ROOT_CERT`; with the emulator provisioning script that root comes from
+`LIBSPDM_TPM_ROOT_CERT`.
+
+`LIBSPDM_TPM_QUOTE_TCG_VENDOR_ID` is the two-byte VendorID of the sample's vendor-defined
+TPM Quote element under `SPDM_REGISTRY_ID_TCG` (default `0x0000` in
+`library/spdm_tpm_quote_opaque.h` under `os_stub/include`). `0x0000` is a sample placeholder;
+product peers must use the same assigned TCG Vendor ID. The decoder matches that compile-time value; a mismatch is not
+recognized as a Quote.
 
 **Note:** The `*_SLOT_IDS`, `*_HANDLES`, and `*_CERTCHAINS` lists are mapped by entry position. For example, `LIBSPDM_TPM_RESPONDER_SLOT_IDS="0;1;4"` maps the first responder handle/certchain pair to slot 0, the second pair to slot 1, and the third pair to slot 4. This supports empty/non-contiguous SPDM slots.
 
 The sample reads each Responder slot's certificate chain from that slot's NV index, and the
-Requester's chain from its slot 0 NV index. It does not select the signing key by slot: it signs
-with the handle configured for the slot whose ID equals the KeyPairID that libspdm passes to the
-signing functions, and with the slot 0 handle when no such slot exists. Without multiple keys
-that KeyPairID is always 0, so every slot signs with the slot 0 handle and every Responder slot's
-certificate chain must be for that key. This is why the example above, like the default
-configuration, uses one handle for all slots.
+Requester's chain from its slot 0 NV index. Signing uses the KeyPairID that libspdm passes to
+the signing functions, not the certificate SlotID: KeyPairID 0 selects the handle configured
+for slot 0; a non-zero KeyPairID indexes the endpoint key table 1-based and returns NULL when
+out of range or when the entry is the quote-only IAK, which is never used for SPDM signing.
+This is why the example above, like the default configuration, uses one handle for all
+identity slots.
+
+Handles that refer to the same public key share one KeyPairID. The restricted IAK is Quote-only and is
+never an SPDM authentication key. DSP0274 requires a `MULTI_KEY_CAP` responder to expose at
+least two keys of the same algorithm usable for Responder authentication, and the Quote profile needs multi-key
+DIGESTS so the IAK slot can publish `CertInfo` / `KeyUsage`. With only one distinct identity
+handle the sample therefore refuses to advertise `MULTI_KEY_CAP` or enable Quote OpaqueData.
+To run honest multi-key Quotes, provision a second unrestricted identity signing key and its
+certificate chain (not the IAK), then map that key to SPDM slot 4, for example:
+
+```
+-DLIBSPDM_TPM_RESPONDER_SLOT_IDS="0;1;4"
+-DLIBSPDM_TPM_RESPONDER_HANDLES="0x81020000;0x81020000;0x81020002"
+-DLIBSPDM_TPM_RESPONDER_CERTCHAINS="0x01C90200;0x01C90200;0x01C90210"
+```
+
+An integration can provision a primary IDevID (`0x81020000` / `0x01C90200`), a second
+same-algorithm identity key (`0x81020002` / `0x01C90210`) for slot 4, and the IAK. Default
+CMake shares one handle across slots 0/1/4 (single-key, no MULTI_KEY/Quote); pass the handles
+above to enable the Quote path. CMake reports `LIBSPDM_TPM_RESPONDER_AUTH_KEY_COUNT` from
+distinct responder handles; runtime
+`libspdm_tpm_responder_auth_key_count(base_hash_algo, base_asym_algo)` returns the
+number of associated non-Quote keys that support the requested SPDM signing scheme and hash.
+Before offering multi-key authentication, the Responder must also match each signing key to
+its certificate chain in a slot it can publish.
 
 ---
 
@@ -55,9 +104,37 @@ The TPM integration layer provides:
 - Private key protection (keys never leave TPM)
 - Public key access for SPDM flows
 - PCR reads for measurements
+- TPM2_Quote evidence for the PCR measurements, signed by a restricted IAK
 - NV storage access for certificates/config
 
 These APIs are designed to plug into libspdm cryptographic and measurement flows.
+
+The TPM device-secret sample writes Quote OpaqueData to a response buffer supplied by the Responder
+during measurement collection. The PCR blocks and Quote use the same snapshot and are returned in
+one MEASUREMENTS response. The sample MEL is fixed data shared by HEM calculation and
+GET_MEASUREMENT_EXTENSION_LOG.
+
+Quote OpaqueData is off by default. Set `LIBSPDM_DATA_LOCAL_TPM_QUOTE_SUPPORT` to a non-zero
+`uint8_t` so signed PCR measurements also produce a Quote when OpaqueDataFmt1, a multi-key
+connection with at least two authentication keys, and an IAK certificate slot configured for DIGESTS
+are all in place. Without that flag, OpaqueDataFmt1 alone does not enable Quotes. Ordinary
+connections omit the IAK slot and do not emit a Quote. If the flag is set on a multi-key
+connection but the IAK slot is not ready, signed PCR collection fails rather than returning a
+Quote that names an unpublished slot.
+
+### IAK DIGESTS publish steps (multi-key Quote)
+
+1. Provision the restricted IAK handle and its certificate NV index; keep the IAK slot out of
+   `LIBSPDM_TPM_RESPONDER_SLOT_IDS` and mark it in `LIBSPDM_DATA_LOCAL_SIGNING_DISABLED_SLOT_MASK`.
+2. Negotiate SPDM 1.3+ with `MULTI_KEY_CAP` only when at least two distinct identity signing
+   keys are configured (see above).
+3. On each negotiation, load the IAK chain into the IAK slot when the leaf matches
+   `BaseAsymAlgo` and the TPM IAK public key. Include the slot in
+   `LIBSPDM_DATA_LOCAL_SUPPORTED_SLOT_MASK`, provision the chain and its KeyPairID, and set
+   `CertInfo` to `GenericCert` and `KeyUsage` to `StandardsKeyUse` only. Enable
+   `LIBSPDM_DATA_LOCAL_TPM_QUOTE_SUPPORT` once the slot is ready.
+4. Multi-key DIGESTS then advertises the IAK for GET_CERTIFICATE / evidence binding. Without
+   multi-key, the signing-disabled IAK slot is omitted from DIGESTS and Quotes stay off.
 
 ---
 
@@ -133,6 +210,78 @@ if (!libspdm_tpm_read_pcr(SPDM_ALGORITHMS_MEASUREMENT_HASH_ALGO_TPM_ALG_SHA_256,
 - `hash_algo`: the PCR bank, as an SPDM `MeasurementHashAlgo` value
 - `index`: PCR number
 
+To read several PCRs in one consistent snapshot, for example the PCRs that a TPM2_Quote attests:
+
+```c
+uint8_t pcrs[] = {0, 1, 7};
+uint8_t values[3 * 32];
+size_t values_size = sizeof(values);
+
+if (!libspdm_tpm_read_pcrs(SPDM_ALGORITHMS_MEASUREMENT_HASH_ALGO_TPM_ALG_SHA_256, pcrs, 3,
+                           values, &values_size)) {
+    printf("Failed to read PCRs\n");
+    return -1;
+}
+```
+
+- `pcr_indices`: strictly ascending PCR numbers (0..23)
+- `pcr_values`: the digests, concatenated in `pcr_indices` order; with `NULL` the function
+  returns the required size in `pcr_values_size`
+
+---
+
+## TPM Quote Evidence for Measurements
+
+The implementation-defined Quote element has a 6-byte header: `version`, `iak_slot_id`, and
+little-endian `attest_size` and `signature_size`. The header is followed by the marshaled
+`TPM2B_ATTEST` and `TPMT_SIGNATURE`. The element version is 1.
+
+The TPM sample reports PCR 0..14 as measurement blocks (`library/spdm_tpm_pcr.h`: PCR n at
+measurement index n + 1, so index 1..15). Index 0x10 (SVN) is always a non-PCR block; index 0x11
+(HEM) is reported only at SPDM 1.3+. PCR 15 is not reported yet. At SPDM 1.3+, PCR 6 and 8..14 use
+`HASH_EXTEND_MEASUREMENT`; before 1.3 those same digests use `MUTABLE_FIRMWARE` because `0x08` is
+reserved in DSP0274 1.2. Earlier versions omit HEM from the total count and ALL response, and
+reject a single-index HEM query. For a GET_MEASUREMENTS that requests a signature, when
+`LIBSPDM_DATA_LOCAL_TPM_QUOTE_SUPPORT` is enabled, OpaqueDataFmt1 is negotiated, the connection
+is multi-key, and the IAK slot is configured for DIGESTS, `libspdm_measurement_collection()`
+also produces a TPM2_Quote of the reported PCRs. The IAK certificate is loaded only when its
+leaf public key matches both the negotiated `BaseAsymAlgo` and the TPM IAK handle.
+Multi-key DIGESTS CertInfo/KeyUsage marks the slot evidence-only; ordinary connections do not
+publish an IAK slot or emit a Quote.
+
+1. `libspdm_tpm_read_pcrs()` reads the reported PCRs. TPM2_PCR_Read returns at most eight
+   digests per command. A counter change between commands restarts the read. Across multiple
+   commands this guarantees a consistent snapshot only when updates to the selected PCRs
+   increment `pcrUpdateCounter` (see `TPM_PT_PCR_NO_INCREMENT`). Quote verification checks the
+   PCR digest independently and uses the requester nonce for freshness.
+2. `libspdm_tpm_quote()` quotes the same PCRs with the restricted IAK
+   (`LIBSPDM_TPM_HANDLE_IAK`); the qualifying data is the requester nonce. If
+   `libspdm_tpm_is_restricted_signing_key()` does not confirm the IAK, the collection fails and
+   the IAK is not added to the key-pair table.
+3. `libspdm_tpm_verify_quote_pcrs()` checks the Quote against the snapshot with the IAK public key.
+   If a PCR was extended in between, the collection is repeated a bounded number of times and
+   then fails, so the measurement record and the Quote always describe the same PCR state.
+4. `libspdm_tpm_quote_opaque_encode()` encodes the Quote as one `SPDM_REGISTRY_ID_TCG` element of
+   the general opaque data table (OpaqueDataFmt1). The measurement collection writes it to
+   the current response's opaque data buffer.
+
+The Quote is extra evidence: `MEASUREMENTS.Signature` is still made with the SPDM signing key.
+The element layout is in `library/spdm_tpm_quote_opaque.h`.
+
+A Requester verifies the evidence with:
+
+| API | Purpose |
+| --- | ------- |
+| `libspdm_tpm_quote_opaque_parse()` | One-pass parse of OpaqueData: `ABSENT`, `VALID` (IAK slot + Quote), or `MALFORMED` |
+| `libspdm_tpm_verify_quote_measurement_record()` | Verify the Quote signature, nonce and PCR blocks. The caller passes `pcr_measurement_indices` (PCR n maps to that measurement index, or 0 if not reported); `LIBSPDM_TPM_PCR_MEASUREMENT_INDICES` is the TPM sample profile |
+| `libspdm_tpm_verify_quote_pcrs()` | Verify a Quote against a known PCR list and values. The caller must establish that the signing key is restricted, for example through `tcg-cap-verifiedTPMRestricted`. RSAPSS Quotes use salt-length auto so both digest-length and max salt verify |
+| `libspdm_tpm_get_cert_device_identity()` | Extract the TCG TPM hardware identity and certificatePolicies bitmask (`LIBSPDM_TPM_CERT_POLICY_*`) from a certificate with valid TPM protection policies. Callers authenticate the chains and apply role checks (IAK restricted, IDevID not) when binding identities |
+| `libspdm_tpm_get_public_key_from_cert()` | Extract an RSA or NIST EC public key and a compatible SPDM algorithm identifier from a DER certificate, independently of negotiation; certificate authentication remains the caller's responsibility |
+
+Which slots to trust and how to compare the certificate identities is verifier policy, left to the
+caller. `libspdm_tpm_get_pub_key_handle()` returns the public part of a TPM key handle as a
+software key, for example to verify a Quote locally.
+
 ---
 
 ## Reading TPM NV Storage
@@ -160,9 +309,9 @@ generates as `LIBSPDM_TPM_HANDLE_*_CERTCHAIN_SLOT_n`.
 
 | SPDM Operation   | TPM API                          |
 | ---------------- | -------------------------------- |
-| `CERTIFICATE`    | `libspdm_tpm_read_nv`            |
+| `CERTIFICATE`    | `libspdm_tpm_read_nv` (IAK chain on `LIBSPDM_TPM_IAK_SLOT_ID`) |
 | `CHALLENGE_AUTH` | `libspdm_tpm_get_pvt_key_handle` |
-| `MEASUREMENTS`   | `libspdm_tpm_read_pcr`           |
+| `MEASUREMENTS`   | `libspdm_tpm_read_pcrs`; OpaqueData: `libspdm_tpm_quote` |
 | `KEY_EXCHANGE`   | TPM-backed keys                  |
 
 ---

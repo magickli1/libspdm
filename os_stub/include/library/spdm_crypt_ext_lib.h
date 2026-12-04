@@ -169,6 +169,8 @@ bool libspdm_tpm_device_init();
  * The returned context is intended to be used internally by libspdm for
  * cryptographic operations such as signing during SPDM authentication flows.
  *
+ * Free the returned context with libspdm_tpm_free_key_context().
+ *
  * @param[in]  handle    Optional TPM or device handle (implementation-defined).
  * @param[out] context   Pointer to receive the TPM private key context.
  *
@@ -184,7 +186,7 @@ bool libspdm_tpm_get_pvt_key_handle(const void *handle, void **context);
  * of a TPM-managed key. The public key is typically used for certificate
  * construction, verification, or SPDM key exchange operations.
  *
- * The format and lifetime of the returned context are implementation-defined.
+ * Free the returned context with libspdm_tpm_free_key_context().
  *
  * @param[in]  handle    Optional TPM or device handle (implementation-defined).
  * @param[out] context   Pointer to receive the TPM public key context.
@@ -193,6 +195,26 @@ bool libspdm_tpm_get_pvt_key_handle(const void *handle, void **context);
  * @retval false  Failed to retrieve public key context.
  */
 bool libspdm_tpm_get_pub_key_handle(const void *handle, void **context);
+
+/* Free a context returned by libspdm_tpm_get_pub_key_handle() or
+ * libspdm_tpm_get_pvt_key_handle(). NULL is ignored. */
+void libspdm_tpm_free_key_context(void *context);
+
+/* Read the actual TPM key algorithm (SPDM_KEY_PAIR_ASYM_ALGO_CAP_*) and its
+ * DER AlgorithmIdentifier. Buffer size is updated on success or insufficient space. */
+bool libspdm_tpm_get_key_info(const void *handle, uint32_t *asym_algo,
+                              void *public_key_info, size_t *public_key_info_size);
+
+/* Extract a supported RSA or NIST EC public key and its SPDM base asymmetric algorithm
+ * from a DER certificate, independently of SPDM negotiation. This does not authenticate
+ * the certificate. Free the returned context with libspdm_asym_free(*asym_algo, *context). */
+bool libspdm_tpm_get_public_key_from_cert(const uint8_t *cert, size_t cert_size,
+                                          uint32_t *asym_algo, void **context);
+
+/* True when both contexts wrap the same RSA or NIST EC public key.
+ * RSA keys compare equal by modulus and public exponent, so rsaEncryption and
+ * rsassaPss encodings of the same key match. */
+bool libspdm_tpm_public_keys_equal(const void *key1, const void *key2);
 
 /**
  * Read a TPM Platform Configuration Register (PCR) value.
@@ -262,6 +284,15 @@ bool libspdm_tpm_quote(
     void *quote_buffer,
     size_t *quote_buffer_size);
 
+/* Return true if the TPM object at key_handle_str is a restricted, fixedTPM signing key
+ * (restricted | sign | fixedTPM set, decrypt clear), as required for an IAK. */
+bool libspdm_tpm_is_restricted_signing_key(const void *key_handle_str);
+
+/* Read the SPDM signing schemes and hashes allowed by an unrestricted TPM key.
+ * The scheme mask covers its key type; the caller also checks the size or curve. */
+bool libspdm_tpm_get_signing_key_algorithms(const void *key_handle_str,
+                                            uint32_t *base_asym_algos, uint32_t *base_hash_algos);
+
 /**
  * Verify a TPM 2.0 Quote against a public key and expected qualifying data.
  *
@@ -288,6 +319,198 @@ bool libspdm_tpm_verify_quote(
     size_t quote_buffer_size,
     const uint8_t *expected_nonce,
     size_t expected_nonce_size);
+
+/**
+ * Read a set of TPM PCRs from one PCR bank in a single consistent snapshot.
+ *
+ * The PCRs are read with TPM2_PCR_Read (the TPM returns at most eight digests per command).
+ * A change in pcrUpdateCounter between commands restarts the read. Across multiple commands,
+ * consistency requires the selected PCRs to update that counter when modified. Values are
+ * concatenated in the order of pcr_indices.
+ *
+ * @param[in]     hash_algo         SPDM measurement hash algo selecting the PCR bank.
+ * @param[in]     pcr_indices       PCR indices (0..23), strictly ascending.
+ * @param[in]     pcr_count         Number of PCR indices (1..24).
+ * @param[out]    pcr_values        Buffer to receive pcr_count digests, or NULL for a size query.
+ * @param[in,out] pcr_values_size   On input, size of pcr_values; on output, size used or required.
+ *
+ * @retval true   The PCRs were read, or the required size was returned for a NULL pcr_values.
+ * @retval false  Invalid parameters, buffer too small (required size returned), or TPM failure.
+ */
+bool libspdm_tpm_read_pcrs(uint32_t hash_algo, const uint8_t *pcr_indices, size_t pcr_count,
+                           void *pcr_values, size_t *pcr_values_size);
+
+/**
+ * Verify a TPM 2.0 Quote of a known PCR set.
+ *
+ * quote_buffer is exactly MU(TPM2B_ATTEST) || MU(TPMT_SIGNATURE), as libspdm_tpm_quote()
+ * produces it; trailing bytes are rejected. In addition to the checks of
+ * libspdm_tpm_verify_quote(), the Quote must:
+ * - be a TPM-generated TPM_ST_ATTEST_QUOTE with extraData equal to expected_nonce (required);
+ * - select exactly pcr_indices in the PCR bank of pcr_hash_algo;
+ * - carry pcrDigest = H(pcr_values), H being the hash of the Quote signature scheme;
+ * - be signed (ECDSA, RSASSA or RSAPSS) by pub_key_context. The asymmetric algorithm is
+ *   taken from the public key, so it does not have to match the SPDM BaseAsymAlgo.
+ *
+ * TPM_GENERATED_VALUE only proves TPM origin when pub_key_context belongs to a restricted
+ * signing key. This function cannot check that; the caller must establish it, e.g. from a
+ * certificate asserting tcg-cap-verifiedTPMRestricted
+ * (LIBSPDM_TPM_CERT_POLICY_RESTRICTED from libspdm_tpm_get_cert_device_identity()).
+ *
+ * @param[in]  pub_key_context      Public key context of the Quote signing key (IAK).
+ * @param[in]  quote_buffer         Marshaled quote (attest + signature).
+ * @param[in]  quote_buffer_size    Size in bytes of quote_buffer.
+ * @param[in]  expected_nonce       Expected qualifying data.
+ * @param[in]  expected_nonce_size  Size of expected_nonce (1..64).
+ * @param[in]  pcr_hash_algo        SPDM measurement hash algo of the PCR bank.
+ * @param[in]  pcr_indices          Expected PCR indices (0..23), strictly ascending.
+ * @param[in]  pcr_count            Number of PCR indices.
+ * @param[in]  pcr_values           Expected PCR values, concatenated in pcr_indices order.
+ * @param[in]  pcr_values_size      Size of pcr_values (pcr_count * PCR digest size).
+ *
+ * @retval true   The Quote is authentic, fresh and attests exactly these PCR values.
+ * @retval false  Verification failed.
+ */
+bool libspdm_tpm_verify_quote_pcrs(
+    const void *pub_key_context,
+    const void *quote_buffer,
+    size_t quote_buffer_size,
+    const uint8_t *expected_nonce,
+    size_t expected_nonce_size,
+    uint32_t pcr_hash_algo,
+    const uint8_t *pcr_indices,
+    size_t pcr_count,
+    const void *pcr_values,
+    size_t pcr_values_size);
+
+/**
+ * Verify a TPM 2.0 Quote against the PCR measurement blocks of a MEASUREMENTS record.
+ *
+ * The PCR blocks are found through the caller's index profile: pcr_measurement_indices[n] is
+ * the measurement index that reports PCR n, or 0 if PCR n is not reported
+ * (LIBSPDM_TPM_PCR_MEASUREMENT_INDICES in library/spdm_tpm_pcr.h is the os_stub profile).
+ * Other blocks are ignored but must be well formed. Each PCR block must be a DMTF digest of
+ * the PCR bank size and appear once, and the record must hold at least one.
+ * The Quote must then pass libspdm_tpm_verify_quote_pcrs() for exactly these PCRs and values.
+ *
+ * @param[in]  pub_key_context            Public key context of the Quote signing key (IAK).
+ * @param[in]  quote_buffer               MU(TPM2B_ATTEST) || MU(TPMT_SIGNATURE).
+ * @param[in]  quote_buffer_size          Size in bytes of quote_buffer.
+ * @param[in]  expected_nonce             Expected qualifying data (GET_MEASUREMENTS Nonce).
+ * @param[in]  expected_nonce_size        Size of expected_nonce.
+ * @param[in]  measurement_hash_algo      SPDM measurement hash algo (PCR bank).
+ * @param[in]  pcr_measurement_indices    Measurement index of each PCR, 0 if not reported.
+ * @param[in]  pcr_count                  Number of entries in pcr_measurement_indices (1..24).
+ * @param[in]  measurement_record         MEASUREMENTS MeasurementRecord.
+ * @param[in]  measurement_record_length  Size of measurement_record.
+ *
+ * @retval true   The Quote is authentic, fresh and attests exactly the reported PCRs.
+ * @retval false  Malformed record or profile, no PCR block, or Quote verification failed.
+ */
+bool libspdm_tpm_verify_quote_measurement_record(
+    const void *pub_key_context,
+    const void *quote_buffer,
+    size_t quote_buffer_size,
+    const uint8_t *expected_nonce,
+    size_t expected_nonce_size,
+    uint32_t measurement_hash_algo,
+    const uint8_t *pcr_measurement_indices,
+    size_t pcr_count,
+    const void *measurement_record,
+    size_t measurement_record_length);
+
+/* Maximum DER size of a TCG HardwareModuleName returned by
+ * libspdm_tpm_get_cert_device_identity(). */
+#define LIBSPDM_TPM_HW_MODULE_NAME_MAX_SIZE 128
+
+/**
+ * Read the single Subject CN from a DER leaf directly signed by the given DER CA.
+ * The returned UTF-8 value has no embedded NUL and is never truncated.
+ * On input, common_name_size is the output buffer capacity. On success it is
+ * the length in bytes excluding the terminating NUL.
+ * This check supplements the caller's normal certificate chain validation.
+ */
+bool libspdm_tpm_get_issuer_bound_common_name(const uint8_t *cert, size_t cert_size,
+                                              const uint8_t *issuer, size_t issuer_size,
+                                              char *common_name, size_t *common_name_size);
+
+/* TCG "TPM 2.0 Keys for Device Identity and Attestation" v1.10 sec. 8.2
+ * certificatePolicies assertions returned by libspdm_tpm_get_cert_device_identity(). */
+#define LIBSPDM_TPM_CERT_POLICY_RESIDENCY          (1U << 0) /* tcg-cap-verifiedTPMResidency */
+#define LIBSPDM_TPM_CERT_POLICY_FIXED              (1U << 1) /* tcg-cap-verifiedTPMFixed */
+#define LIBSPDM_TPM_CERT_POLICY_RESTRICTED         (1U << 2) /* tcg-cap-verifiedTPMRestricted */
+#define LIBSPDM_TPM_CERT_POLICY_INTENDED_USE_DEVID (1U << 3) /* tcg-cap-intendedUseDevID */
+
+/**
+ * Get the TPM identity fields of a TCG DevID / IAK certificate (TCG "TPM 2.0 Keys for Device
+ * Identity and Attestation" v1.10 sec. 8).
+ *
+ * - hw_module_name: when present, the DER HardwareModuleName of the SubjectAltName otherName
+ *   id-on-hardwareModuleName (RFC 4108), with hwType TPM 2.0 (2.23.133.1.2) and a non-empty
+ *   hwSerialNum. It identifies the TPM; certificates of keys in the same TPM carry the same
+ *   value. Optional: if the certificate has no SubjectAltName or no such otherName,
+ *   *hw_module_name_size is set to 0. A present but malformed hardwareModuleName is rejected.
+ * - policy_flags: bitmask of TCG certificatePolicies assertions (LIBSPDM_TPM_CERT_POLICY_*).
+ *   Role checks (IAK must assert RESTRICTED; IDevID must not) are verifier policy.
+ *
+ * Comparing these values between certificates is verifier policy and left to the caller.
+ * The certificate must assert TPM residency, fixedTPM, or restricted TPM protection. Per TCG,
+ * verifiedTPMRestricted is mutually exclusive with verifiedTPMFixed and intendedUseDevID.
+ * Duplicate TCG policies and malformed identity fields are rejected.
+ * This function does not authenticate the certificate; callers must verify its trust chain.
+ *
+ * @param[in]     cert                 DER X.509 certificate.
+ * @param[in]     cert_size            Size of cert.
+ * @param[out]    hw_module_name       Buffer for the HardwareModuleName DER.
+ * @param[in,out] hw_module_name_size  On input, size of hw_module_name; on output, size used
+ *                                     or 0 when absent.
+ * @param[out]    policy_flags         Asserted TCG certificatePolicies (LIBSPDM_TPM_CERT_POLICY_*).
+ *
+ * @retval true   The certificate has valid TPM policies (and a valid hardwareModuleName when
+ *                that SAN otherName is present).
+ * @retval false  Malformed identity or policies, or buffer too small.
+ */
+bool libspdm_tpm_get_cert_device_identity(const uint8_t *cert, size_t cert_size,
+                                          uint8_t *hw_module_name, size_t *hw_module_name_size,
+                                          uint32_t *policy_flags);
+
+/**
+ * Encode a TPM2_Quote as MEASUREMENTS OpaqueData (OpaqueDataFmt1 general opaque data table
+ * with one SPDM_REGISTRY_ID_TCG element, see library/spdm_tpm_quote_opaque.h).
+ *
+ * @param[in]     iak_slot_id   SPDM slot of the IAK certificate chain.
+ * @param[in]     quote         MU(TPM2B_ATTEST) || MU(TPMT_SIGNATURE).
+ * @param[in]     quote_size    Size of quote.
+ * @param[out]    opaque_data   Destination buffer.
+ * @param[in,out] opaque_size   On input, size of opaque_data; on output, size used or required.
+ *
+ * @retval true   The opaque data was written.
+ * @retval false  Malformed quote, or buffer too small (required size returned).
+ */
+bool libspdm_tpm_quote_opaque_encode(uint8_t iak_slot_id, const void *quote, size_t quote_size,
+                                     void *opaque_data, size_t *opaque_size);
+
+/**
+ * One-pass parse of MEASUREMENTS OpaqueData for a TPM Quote element.
+ *
+ * LIBSPDM_TPM_QUOTE_OPAQUE_ABSENT:
+ *   empty opaque, or a well-formed general table with no TCG Quote element, or opaque that is
+ *   not a general opaque data table (left to other policies).
+ * LIBSPDM_TPM_QUOTE_OPAQUE_VALID:
+ *   exactly one well-formed Quote element; outputs are filled.
+ * LIBSPDM_TPM_QUOTE_OPAQUE_MALFORMED:
+ *   a TCG Quote element header is present but the body / table layout around it is invalid
+ *   (including duplicate Quote elements).
+ */
+typedef enum {
+    LIBSPDM_TPM_QUOTE_OPAQUE_ABSENT = 0,
+    LIBSPDM_TPM_QUOTE_OPAQUE_VALID = 1,
+    LIBSPDM_TPM_QUOTE_OPAQUE_MALFORMED = 2,
+} libspdm_tpm_quote_opaque_result_t;
+
+libspdm_tpm_quote_opaque_result_t libspdm_tpm_quote_opaque_parse(
+    const void *opaque_data, size_t opaque_size,
+    uint8_t *iak_slot_id, const void **quote, size_t *quote_size);
 
 #endif /* LIBSPDM_TPM_SUPPORT */
 

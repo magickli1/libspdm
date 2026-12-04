@@ -6,6 +6,10 @@
 
 #include "internal/libspdm_responder_lib.h"
 
+#if LIBSPDM_TPM_SUPPORT
+#include "library/spdm_crypt_ext_lib.h"
+#endif
+
 #if LIBSPDM_ENABLE_CAPABILITY_MEAS_CAP
 
 libspdm_return_t libspdm_register_meas_log_reset_callback(
@@ -95,6 +99,23 @@ libspdm_return_t libspdm_get_response_measurements(libspdm_context_t *spdm_conte
     size_t measurements_size;
     uint8_t *opaque_data;
     size_t opaque_data_size;
+    uint8_t callback_opaque_data[SPDM_MAX_OPAQUE_DATA_SIZE];
+    size_t callback_opaque_data_size;
+#if LIBSPDM_TPM_SUPPORT
+    uint8_t collected_opaque_data[SPDM_MAX_OPAQUE_DATA_SIZE];
+    libspdm_measurement_opaque_output_t opaque_output = {
+        .buffer = collected_opaque_data,
+        .capacity = sizeof(collected_opaque_data),
+        .size = 0,
+    };
+#else
+    libspdm_measurement_opaque_output_t opaque_output = {
+        .buffer = NULL,
+        .capacity = 0,
+        .size = 0,
+    };
+#endif
+    size_t response_overhead;
     size_t meas_opaque_buffer_size;
     bool ret;
     libspdm_session_info_t *session_info;
@@ -180,6 +201,7 @@ libspdm_return_t libspdm_get_response_measurements(libspdm_context_t *spdm_conte
             response_size, response);
     }
 
+    slot_id_param = 0;
     if ((spdm_request->header.param1 &
          SPDM_GET_MEASUREMENTS_REQUEST_ATTRIBUTES_GENERATE_SIGNATURE) != 0) {
         if (spdm_request->header.spdm_version >= SPDM_MESSAGE_VERSION_11) {
@@ -190,6 +212,8 @@ libspdm_return_t libspdm_get_response_measurements(libspdm_context_t *spdm_conte
                     SPDM_ERROR_CODE_INVALID_REQUEST, 0,
                     response_size, response);
             }
+            slot_id_param = spdm_request->slot_id_param &
+                            SPDM_GET_MEASUREMENTS_REQUEST_SLOT_ID_MASK;
             spdm_request_size = sizeof(spdm_get_measurements_request_t);
         } else {
             if (request_size <
@@ -203,6 +227,12 @@ libspdm_return_t libspdm_get_response_measurements(libspdm_context_t *spdm_conte
             }
             spdm_request_size = sizeof(spdm_get_measurements_request_t) -
                                 sizeof(spdm_request->slot_id_param);
+        }
+        if (libspdm_responder_slot_signing_disabled(spdm_context, slot_id_param)) {
+            libspdm_reset_message_m(spdm_context, session_info);
+            return libspdm_generate_error_response(
+                spdm_context, SPDM_ERROR_CODE_INVALID_REQUEST, 0,
+                response_size, response);
         }
     } else {
         if (request_size < sizeof(spdm_message_header_t)) {
@@ -262,14 +292,58 @@ libspdm_return_t libspdm_get_response_measurements(libspdm_context_t *spdm_conte
         request_context = NULL;
     }
 
-    /* response_size should be large enough to hold a MEASUREMENTS response without
-     * measurements or opaque data. */
-    LIBSPDM_ASSERT(*response_size >= (sizeof(spdm_measurements_response_t) +
-                                      SPDM_NONCE_SIZE + sizeof(uint16_t) + signature_size));
+    response_overhead = sizeof(spdm_measurements_response_t) + SPDM_NONCE_SIZE +
+                        sizeof(uint16_t) + signature_size + request_context_size;
+    if (*response_size < response_overhead) {
+        libspdm_reset_message_m(spdm_context, session_info);
+        return libspdm_generate_error_response(
+            spdm_context, SPDM_ERROR_CODE_UNSPECIFIED, 0, response_size, response);
+    }
+    meas_opaque_buffer_size = *response_size - response_overhead;
 
-    meas_opaque_buffer_size = *response_size - (sizeof(spdm_measurements_response_t) +
-                                                SPDM_NONCE_SIZE + sizeof(uint16_t) +
-                                                signature_size);
+    /* Validate the signing slot before measurement collection so Quote/PCR TPM work
+     * is not performed when the response cannot be signed. */
+    if ((spdm_request->header.param1 &
+         SPDM_GET_MEASUREMENTS_REQUEST_ATTRIBUTES_GENERATE_SIGNATURE) != 0) {
+        if (spdm_request->header.spdm_version >= SPDM_MESSAGE_VERSION_11) {
+            if ((slot_id_param != 0xF) && (slot_id_param >= SPDM_MAX_SLOT_COUNT)) {
+                libspdm_reset_message_m(spdm_context, session_info);
+                return libspdm_generate_error_response(
+                    spdm_context,
+                    SPDM_ERROR_CODE_INVALID_REQUEST, 0,
+                    response_size, response);
+            }
+            if (slot_id_param != 0xF) {
+                if (spdm_context->local_context
+                    .local_cert_chain_provision[slot_id_param] == NULL) {
+                    libspdm_reset_message_m(spdm_context, session_info);
+                    return libspdm_generate_error_response(
+                        spdm_context, SPDM_ERROR_CODE_INVALID_REQUEST,
+                        0, response_size, response);
+                }
+            } else {
+                if (spdm_context->local_context
+                    .local_public_key_provision == NULL) {
+                    libspdm_reset_message_m(spdm_context, session_info);
+                    return libspdm_generate_error_response(
+                        spdm_context, SPDM_ERROR_CODE_INVALID_REQUEST,
+                        0, response_size, response);
+                }
+            }
+
+            if ((spdm_request->header.spdm_version >= SPDM_MESSAGE_VERSION_13) &&
+                spdm_context->connection_info.multi_key_conn_rsp &&
+                (slot_id_param != 0xF)) {
+                if ((spdm_context->local_context.local_key_usage_bit_mask[slot_id_param] &
+                     SPDM_KEY_USAGE_BIT_MASK_MEASUREMENT_USE) == 0) {
+                    libspdm_reset_message_m(spdm_context, session_info);
+                    return libspdm_generate_error_response(
+                        spdm_context, SPDM_ERROR_CODE_INVALID_REQUEST,
+                        0, response_size, response);
+                }
+            }
+        }
+    }
 
     libspdm_zero_mem(response, *response_size);
 
@@ -278,6 +352,7 @@ libspdm_return_t libspdm_get_response_measurements(libspdm_context_t *spdm_conte
     measurements = (uint8_t*)response + sizeof(spdm_measurements_response_t);
     measurements_size = meas_opaque_buffer_size;
 
+    spdm_context->measurement_opaque_output = &opaque_output;
     status = libspdm_measurement_collection(
         spdm_context,
         session_id,
@@ -289,16 +364,14 @@ libspdm_return_t libspdm_get_response_measurements(libspdm_context_t *spdm_conte
         ((spdm_request->header.param1 &
           SPDM_GET_MEASUREMENTS_REQUEST_ATTRIBUTES_GENERATE_SIGNATURE) != 0) ?
         spdm_request->nonce : NULL,
-        ((spdm_request->header.param1 &
-          SPDM_GET_MEASUREMENTS_REQUEST_ATTRIBUTES_GENERATE_SIGNATURE) != 0 &&
-         spdm_request->header.spdm_version >= SPDM_MESSAGE_VERSION_11) ?
-        (spdm_request->slot_id_param & SPDM_GET_MEASUREMENTS_REQUEST_SLOT_ID_MASK) : 0,
+        slot_id_param,
         request_context_size,
         request_context,
         &content_changed,
         &measurements_count,
         measurements,
         &measurements_size);
+    spdm_context->measurement_opaque_output = NULL;
 
     if (LIBSPDM_STATUS_IS_ERROR(status)) {
         if (status == LIBSPDM_STATUS_MEAS_INVALID_INDEX) {
@@ -332,37 +405,65 @@ libspdm_return_t libspdm_get_response_measurements(libspdm_context_t *spdm_conte
           SPDM_ALGORITHMS_OPAQUE_DATA_FORMAT_MASK) == SPDM_ALGORITHMS_OPAQUE_DATA_FORMAT_NONE)) {
         opaque_data_size = 0;
     } else {
-        opaque_data_size = meas_opaque_buffer_size - measurements_size;
+        /* Collection may already have filled opaque_output (e.g. TPM Quote).
+         * Skip the trailing-opaque callback in that case: sample callbacks return
+         * raw bytes, not OpaqueDataFmt1, and must not be merged as a second table. */
+        callback_opaque_data_size = 0;
+        if (opaque_output.size == 0) {
+            callback_opaque_data_size = meas_opaque_buffer_size - measurements_size;
+            if (callback_opaque_data_size > sizeof(callback_opaque_data)) {
+                callback_opaque_data_size = sizeof(callback_opaque_data);
+            }
+            ret = libspdm_measurement_opaque_data(
+                spdm_context,
+                session_id,
+                spdm_context->connection_info.version,
+                spdm_context->connection_info.algorithm.measurement_spec,
+                spdm_context->connection_info.algorithm.measurement_hash_algo,
+                measurements_index,
+                spdm_request->header.param1,
+                request_context_size,
+                request_context,
+                callback_opaque_data,
+                &callback_opaque_data_size);
+            if (!ret ||
+                (callback_opaque_data_size > sizeof(callback_opaque_data)) ||
+                (callback_opaque_data_size > meas_opaque_buffer_size - measurements_size)) {
+                libspdm_reset_message_m(spdm_context, session_info);
+                return libspdm_generate_error_response(
+                    spdm_context, SPDM_ERROR_CODE_UNSPECIFIED, 0, response_size, response);
+            }
+        }
 
-        ret = libspdm_measurement_opaque_data(
-            spdm_context,
-            session_id,
-            spdm_context->connection_info.version,
-            spdm_context->connection_info.algorithm.measurement_spec,
-            spdm_context->connection_info.algorithm.measurement_hash_algo,
-            measurements_index,
-            spdm_request->header.param1,
-            request_context_size,
-            request_context,
-            opaque_data,
-            &opaque_data_size);
-
-        if (!ret) {
-            libspdm_reset_message_m(spdm_context, session_info);
-            return libspdm_generate_error_response(
-                spdm_context, SPDM_ERROR_CODE_UNSPECIFIED,
-                0, response_size, response);
+        if (opaque_output.size != 0) {
+            if ((opaque_output.size > opaque_output.capacity) ||
+                (opaque_output.size > meas_opaque_buffer_size - measurements_size)) {
+                libspdm_reset_message_m(spdm_context, session_info);
+                return libspdm_generate_error_response(
+                    spdm_context, SPDM_ERROR_CODE_UNSPECIFIED, 0, response_size, response);
+            }
+#if LIBSPDM_TPM_SUPPORT
+            if (libspdm_tpm_quote_opaque_parse(opaque_output.buffer, opaque_output.size,
+                                               NULL, NULL, NULL) !=
+                LIBSPDM_TPM_QUOTE_OPAQUE_VALID) {
+                libspdm_reset_message_m(spdm_context, session_info);
+                return libspdm_generate_error_response(
+                    spdm_context, SPDM_ERROR_CODE_UNSPECIFIED, 0, response_size, response);
+            }
+#endif
+            opaque_data_size = opaque_output.size;
+            libspdm_copy_mem(opaque_data, meas_opaque_buffer_size - measurements_size,
+                             opaque_output.buffer, opaque_data_size);
+        } else {
+            opaque_data_size = callback_opaque_data_size;
+            libspdm_copy_mem(opaque_data, meas_opaque_buffer_size - measurements_size,
+                             callback_opaque_data, opaque_data_size);
         }
     }
 
     LIBSPDM_ASSERT(opaque_data_size <= (meas_opaque_buffer_size - measurements_size));
 
-    spdm_response_size =
-        sizeof(spdm_measurements_response_t) + measurements_size + SPDM_NONCE_SIZE +
-        sizeof(uint16_t) + opaque_data_size + signature_size;
-    if (spdm_request->header.spdm_version >= SPDM_MESSAGE_VERSION_13) {
-        spdm_response_size += SPDM_REQ_CONTEXT_SIZE;
-    }
+    spdm_response_size = response_overhead + measurements_size + opaque_data_size;
 
     LIBSPDM_ASSERT(*response_size >= spdm_response_size);
 
@@ -418,49 +519,9 @@ libspdm_return_t libspdm_get_response_measurements(libspdm_context_t *spdm_conte
         break;
     }
 
-    slot_id_param = 0;
     if ((spdm_request->header.param1 &
          SPDM_GET_MEASUREMENTS_REQUEST_ATTRIBUTES_GENERATE_SIGNATURE) != 0) {
         if (spdm_response->header.spdm_version >= SPDM_MESSAGE_VERSION_11) {
-            slot_id_param = spdm_request->slot_id_param &
-                            SPDM_GET_MEASUREMENTS_REQUEST_SLOT_ID_MASK;
-            if ((slot_id_param != 0xF) && (slot_id_param >= SPDM_MAX_SLOT_COUNT)) {
-                libspdm_reset_message_m(spdm_context, session_info);
-                return libspdm_generate_error_response(
-                    spdm_context,
-                    SPDM_ERROR_CODE_INVALID_REQUEST, 0,
-                    response_size, response);
-            }
-            if (slot_id_param != 0xF) {
-                if (spdm_context->local_context
-                    .local_cert_chain_provision[slot_id_param] == NULL) {
-                    libspdm_reset_message_m(spdm_context, session_info);
-                    return libspdm_generate_error_response(
-                        spdm_context, SPDM_ERROR_CODE_INVALID_REQUEST,
-                        0, response_size, response);
-                }
-            } else {
-                if (spdm_context->local_context
-                    .local_public_key_provision == NULL) {
-                    libspdm_reset_message_m(spdm_context, session_info);
-                    return libspdm_generate_error_response(
-                        spdm_context, SPDM_ERROR_CODE_INVALID_REQUEST,
-                        0, response_size, response);
-                }
-            }
-
-            if ((spdm_request->header.spdm_version >= SPDM_MESSAGE_VERSION_13) &&
-                spdm_context->connection_info.multi_key_conn_rsp &&
-                (slot_id_param != 0xF)) {
-                if ((spdm_context->local_context.local_key_usage_bit_mask[slot_id_param] &
-                     SPDM_KEY_USAGE_BIT_MASK_MEASUREMENT_USE) == 0) {
-                    libspdm_reset_message_m(spdm_context, session_info);
-                    return libspdm_generate_error_response(
-                        spdm_context, SPDM_ERROR_CODE_INVALID_REQUEST,
-                        0, response_size, response);
-                }
-            }
-
             spdm_response->header.param2 = slot_id_param;
             if (spdm_response->header.spdm_version >= SPDM_MESSAGE_VERSION_12) {
                 spdm_response->header.param2 = slot_id_param |

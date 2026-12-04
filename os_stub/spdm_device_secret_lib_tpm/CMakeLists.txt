@@ -19,7 +19,7 @@ function(libspdm_validate_tpm_slot_ids PREFIX SLOT_IDS OUT_MASK)
     set(HAS_SLOT_0 FALSE)
 
     foreach(SLOT_ID ${SLOT_IDS})
-        if(SLOT_ID LESS 0 OR SLOT_ID GREATER 7)
+        if(NOT SLOT_ID MATCHES "^[0-7]$")
             message(FATAL_ERROR "${PREFIX} slot id ${SLOT_ID} is invalid. Valid SPDM slot IDs are 0..7")
         endif()
 
@@ -106,9 +106,43 @@ endif()
 libspdm_validate_tpm_slot_ids("LIBSPDM_TPM_REQUESTER_SLOT_IDS" "${LIBSPDM_TPM_REQUESTER_SLOT_IDS}" REQUESTER_SUPPORTED_SLOT_MASK)
 libspdm_validate_tpm_slot_ids("LIBSPDM_TPM_RESPONDER_SLOT_IDS" "${LIBSPDM_TPM_RESPONDER_SLOT_IDS}" RESPONDER_SUPPORTED_SLOT_MASK)
 
+# Distinct responder handles become distinct SPDM authentication KeyPairIDs. Identical handle
+# strings merge. The restricted IAK is Quote-only and is not counted here. DSP0274 MULTI_KEY_CAP
+# and the Quote profile both require at least two authentication keys.
+set(_LIBSPDM_TPM_RESPONDER_AUTH_HANDLES "${LIBSPDM_TPM_RESPONDER_HANDLES}")
+list(REMOVE_DUPLICATES _LIBSPDM_TPM_RESPONDER_AUTH_HANDLES)
+list(LENGTH _LIBSPDM_TPM_RESPONDER_AUTH_HANDLES LIBSPDM_TPM_RESPONDER_AUTH_KEY_COUNT)
+if(LIBSPDM_TPM_RESPONDER_AUTH_KEY_COUNT LESS 2)
+    message(STATUS
+        "TPM responder has ${LIBSPDM_TPM_RESPONDER_AUTH_KEY_COUNT} distinct auth handle(s); "
+        "default single-key OK (not FATAL). MULTI_KEY/Quote need >= 2 usable auth keys "
+        "at runtime (IAK is Quote-only)")
+endif()
+
+# Restricted IAK used only for TPM2_Quote evidence in MEASUREMENTS.OpaqueData. Its certificate
+# chain is served on a dedicated SPDM slot that is never an SPDM signing slot.
+# Defaults follow TCG "TPM 2.0 Keys for Device Identity and Attestation" v1.10:
+# IAK handle 0x81020001 (sec. 7.3.1), IAK certificate chain NV 0x01C90100 (sec. 7.3.2).
+set(LIBSPDM_TPM_IAK_SLOT_ID "5" CACHE STRING "SPDM slot ID of the TPM IAK certificate chain")
+set(LIBSPDM_TPM_IAK_HANDLE "0x81020001" CACHE STRING "TPM persistent handle of the restricted IAK")
+set(LIBSPDM_TPM_IAK_CERTCHAIN "0x01C90100" CACHE STRING "TPM NV index of the IAK certificate chain")
+# The sample omits the Root CA from its TCG DevID chains and reads it separately
+# to assemble SPDM chains. This default preserves the original sample NV address;
+# it is not a TCG-assigned Root CA index.
+set(LIBSPDM_TPM_ROOT_CERT "0x1500000" CACHE STRING "Sample TPM NV index of the Root CA certificate (DER)")
+
+if(NOT LIBSPDM_TPM_IAK_SLOT_ID MATCHES "^[1-7]$")
+    message(FATAL_ERROR "LIBSPDM_TPM_IAK_SLOT_ID ${LIBSPDM_TPM_IAK_SLOT_ID} is invalid. Valid IAK slot IDs are 1..7")
+endif()
+if(";${LIBSPDM_TPM_RESPONDER_SLOT_IDS};" MATCHES ";${LIBSPDM_TPM_IAK_SLOT_ID};")
+    message(FATAL_ERROR "LIBSPDM_TPM_IAK_SLOT_ID ${LIBSPDM_TPM_IAK_SLOT_ID} must not be an SPDM signing slot (LIBSPDM_TPM_RESPONDER_SLOT_IDS)")
+endif()
+
 message(STATUS "TPM Configuration:")
 message(STATUS "  Requester configured slots: ${LIBSPDM_TPM_REQUESTER_SLOT_IDS}")
 message(STATUS "  Responder configured slots: ${LIBSPDM_TPM_RESPONDER_SLOT_IDS}")
+message(STATUS "  Responder distinct auth keys: ${LIBSPDM_TPM_RESPONDER_AUTH_KEY_COUNT}")
+message(STATUS "  Responder IAK slot: ${LIBSPDM_TPM_IAK_SLOT_ID}")
 
 # Generate keys.h content dynamically
 set(KEYS_H_CONTENT "/**\n")
@@ -123,7 +157,8 @@ set(KEYS_H_CONTENT "${KEYS_H_CONTENT}/* Auto-generated TPM handle configuration 
 set(KEYS_H_CONTENT "${KEYS_H_CONTENT}#define LIBSPDM_TPM_REQUESTER_SLOT_COUNT ${REQUESTER_SLOT_COUNT}\n")
 set(KEYS_H_CONTENT "${KEYS_H_CONTENT}#define LIBSPDM_TPM_REQUESTER_SUPPORTED_SLOT_MASK ${REQUESTER_SUPPORTED_SLOT_MASK}\n")
 set(KEYS_H_CONTENT "${KEYS_H_CONTENT}#define LIBSPDM_TPM_RESPONDER_SLOT_COUNT ${RESPONDER_SLOT_COUNT}\n")
-set(KEYS_H_CONTENT "${KEYS_H_CONTENT}#define LIBSPDM_TPM_RESPONDER_SUPPORTED_SLOT_MASK ${RESPONDER_SUPPORTED_SLOT_MASK}\n\n")
+set(KEYS_H_CONTENT "${KEYS_H_CONTENT}#define LIBSPDM_TPM_RESPONDER_SUPPORTED_SLOT_MASK ${RESPONDER_SUPPORTED_SLOT_MASK}\n")
+set(KEYS_H_CONTENT "${KEYS_H_CONTENT}#define LIBSPDM_TPM_RESPONDER_AUTH_KEY_COUNT ${LIBSPDM_TPM_RESPONDER_AUTH_KEY_COUNT}\n\n")
 
 # Generate requester handle definitions
 set(KEYS_H_CONTENT "${KEYS_H_CONTENT}/* TPM Requester Handles */\n")
@@ -146,6 +181,12 @@ foreach(INDEX RANGE ${RESPONDER_MAX_INDEX})
     set(KEYS_H_CONTENT "${KEYS_H_CONTENT}#define LIBSPDM_TPM_HANDLE_RESPONDER_CERTCHAIN_SLOT_${SLOT_ID} ${CERTCHAIN}\n")
 endforeach()
 
+set(KEYS_H_CONTENT "${KEYS_H_CONTENT}\n/* TPM IAK (restricted, TPM2_Quote only, never an SPDM signing key) */\n")
+set(KEYS_H_CONTENT "${KEYS_H_CONTENT}#define LIBSPDM_TPM_IAK_SLOT_ID ${LIBSPDM_TPM_IAK_SLOT_ID}\n")
+set(KEYS_H_CONTENT "${KEYS_H_CONTENT}#define LIBSPDM_TPM_HANDLE_IAK \"handle:${LIBSPDM_TPM_IAK_HANDLE}\"\n")
+set(KEYS_H_CONTENT "${KEYS_H_CONTENT}#define LIBSPDM_TPM_HANDLE_IAK_CERTCHAIN ${LIBSPDM_TPM_IAK_CERTCHAIN}\n")
+set(KEYS_H_CONTENT "${KEYS_H_CONTENT}#define LIBSPDM_TPM_HANDLE_ROOT_CERT ${LIBSPDM_TPM_ROOT_CERT}\n")
+
 # Write the generated keys.h file
 file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/keys.h "${KEYS_H_CONTENT}")
 
@@ -167,7 +208,7 @@ target_sources(spdm_device_secret_lib_tpm
         ../spdm_device_secret_lib_sample/endpointinfo.c
         ../spdm_device_secret_lib_sample/event.c
         ../spdm_device_secret_lib_sample/key_ex.c
-        ../spdm_device_secret_lib_sample/key_pair.c
+        key_pair.c
         meas.c
         lib.c
         ../spdm_device_secret_lib_sample/psk.c
