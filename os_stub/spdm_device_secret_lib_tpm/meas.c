@@ -12,142 +12,355 @@
 #include <stdio.h>
 #include <assert.h>
 #include <string.h>
-#include <errno.h>
 
 #include <base.h>
 #include "library/memlib.h"
 #include "internal/libspdm_device_secret_lib.h"
 #include "library/spdm_crypt_ext_lib.h"
 #include "internal/libspdm_common_lib.h"
+#include "keys.h"
+#include "library/spdm_tpm_quote_opaque.h"
+#include "library/spdm_tpm_pcr.h"
 
-#if (LIBSPDM_ENABLE_CAPABILITY_MEL_CAP) || (LIBSPDM_ENABLE_CAPABILITY_MEAS_CAP)
+#if !LIBSPDM_MEAS_COLLECTION_OPAQUE_SUPPORT
+#error "TPM Quote OpaqueData requires LIBSPDM_MEAS_COLLECTION_OPAQUE_SUPPORT"
+#endif
 
-#define LIBSPDM_MAX_MEASUREMENT_EXTENSION_LOG_SIZE 0x1000
-uint8_t m_libspdm_mel[LIBSPDM_MAX_MEASUREMENT_EXTENSION_LOG_SIZE];
-
-#endif /* (LIBSPDM_ENABLE_CAPABILITY_MEL_CAP) || (LIBSPDM_ENABLE_CAPABILITY_MEAS_CAP) */
+/* The TPM profile extends the generic four-block sample to PCR 0..14. */
+#define LIBSPDM_TPM_MEASUREMENT_HASH_BLOCK_COUNT LIBSPDM_TPM_PCR_COUNT
+#define LIBSPDM_TPM_MEASUREMENT_BLOCK_COUNT \
+    (LIBSPDM_TPM_MEASUREMENT_HASH_BLOCK_COUNT + 4)
 
 #if (LIBSPDM_ENABLE_CAPABILITY_MEAS_CAP) || (LIBSPDM_ENABLE_CAPABILITY_MEL_CAP)
-void libspdm_generate_mel(uint32_t measurement_hash_algo)
-{
-    spdm_measurement_extension_log_dmtf_t *measurement_extension_log;
-    spdm_mel_entry_dmtf_t *mel_entry1;
-    spdm_mel_entry_dmtf_t *mel_entry2;
-    spdm_mel_entry_dmtf_t *mel_entry3;
+typedef struct {
+    spdm_measurement_extension_log_dmtf_t header;
+    spdm_mel_entry_dmtf_t rom_entry;
+    uint8_t rom[sizeof("ROM") - 1];
+    spdm_mel_entry_dmtf_t boot_fw_entry;
+    uint8_t boot_fw[sizeof("Boot FW") - 1];
+    spdm_mel_entry_dmtf_t version_entry;
+    uint8_t version[sizeof(uint32_t)];
+} libspdm_tpm_sample_mel_t;
 
-    uint8_t rom_informational[] = "ROM";
-    uint8_t bootfv_informational[] = "Boot FW";
-    uint32_t version = 0x0100030A;
-
-    /*generate MEL*/
-    measurement_extension_log = (spdm_measurement_extension_log_dmtf_t *)m_libspdm_mel;
-
-    measurement_extension_log->number_of_entries = 3;
-    measurement_extension_log->mel_entries_len =
-        measurement_extension_log->number_of_entries * sizeof(spdm_mel_entry_dmtf_t) +
-        sizeof(rom_informational) - 1 + sizeof(bootfv_informational) - 1 + sizeof(version);
-    measurement_extension_log->reserved = 0;
-
-    /*MEL Entry 1: informational ROM */
-    mel_entry1 = (spdm_mel_entry_dmtf_t *)((uint8_t *)measurement_extension_log +
-                                           sizeof(spdm_measurement_extension_log_dmtf_t));
-    mel_entry1->mel_index = 1;
-    mel_entry1->meas_index = LIBSPDM_MEASUREMENT_INDEX_HEM;
-    libspdm_write_uint24(mel_entry1->reserved, 0);
-    mel_entry1->measurement_block_dmtf_header.dmtf_spec_measurement_value_type =
-        SPDM_MEASUREMENT_BLOCK_MEASUREMENT_TYPE_INFORMATIONAL |
-        SPDM_MEASUREMENT_BLOCK_MEASUREMENT_TYPE_RAW_BIT_STREAM;
-    mel_entry1->measurement_block_dmtf_header.dmtf_spec_measurement_value_size =
-        sizeof(rom_informational) - 1;
-    libspdm_copy_mem((void *)(mel_entry1 + 1), sizeof(rom_informational) - 1,
-                     rom_informational, sizeof(rom_informational) - 1);
-
-    /*MEL Entry 2: informational Boot FW */
-    mel_entry2 = (spdm_mel_entry_dmtf_t *)((uint8_t *)(mel_entry1 + 1) +
-                                           sizeof(rom_informational) - 1);
-    mel_entry2->mel_index = 2;
-    mel_entry2->meas_index = LIBSPDM_MEASUREMENT_INDEX_HEM;
-    libspdm_write_uint24(mel_entry2->reserved, 0);
-    mel_entry2->measurement_block_dmtf_header.dmtf_spec_measurement_value_type =
-        SPDM_MEASUREMENT_BLOCK_MEASUREMENT_TYPE_INFORMATIONAL |
-        SPDM_MEASUREMENT_BLOCK_MEASUREMENT_TYPE_RAW_BIT_STREAM;
-    mel_entry2->measurement_block_dmtf_header.dmtf_spec_measurement_value_size =
-        sizeof(bootfv_informational) - 1;
-    libspdm_copy_mem((void *)(mel_entry2 + 1), sizeof(bootfv_informational) - 1,
-                     bootfv_informational, sizeof(bootfv_informational) - 1);
-
-    /*MEL Entry 3: version 0x0100030A */
-    mel_entry3 = (spdm_mel_entry_dmtf_t *)((uint8_t *)(mel_entry2 + 1) +
-                                           sizeof(bootfv_informational) - 1);
-    mel_entry3->mel_index = 3;
-    mel_entry3->meas_index = LIBSPDM_MEASUREMENT_INDEX_HEM;
-    libspdm_write_uint24(mel_entry3->reserved, 0);
-    mel_entry3->measurement_block_dmtf_header.dmtf_spec_measurement_value_type =
-        SPDM_MEASUREMENT_BLOCK_MEASUREMENT_TYPE_VERSION |
-        SPDM_MEASUREMENT_BLOCK_MEASUREMENT_TYPE_RAW_BIT_STREAM;
-    mel_entry3->measurement_block_dmtf_header.dmtf_spec_measurement_value_size = sizeof(version);
-    libspdm_copy_mem((void *)(mel_entry3 + 1), sizeof(version), &version, sizeof(version));
-}
-#endif /*(LIBSPDM_ENABLE_CAPABILITY_MEAS_CAP) || (LIBSPDM_ENABLE_CAPABILITY_MEL_CAP)*/
+static const libspdm_tpm_sample_mel_t m_libspdm_tpm_sample_mel = {
+    .header = {
+        .number_of_entries = 3,
+        .mel_entries_len = sizeof(libspdm_tpm_sample_mel_t) -
+                           sizeof(spdm_measurement_extension_log_dmtf_t),
+    },
+    .rom_entry = {
+        .mel_index = 1,
+        .meas_index = LIBSPDM_MEASUREMENT_INDEX_HEM,
+        .measurement_block_dmtf_header = {
+            .dmtf_spec_measurement_value_type =
+                SPDM_MEASUREMENT_BLOCK_MEASUREMENT_TYPE_INFORMATIONAL |
+                SPDM_MEASUREMENT_BLOCK_MEASUREMENT_TYPE_RAW_BIT_STREAM,
+            .dmtf_spec_measurement_value_size = sizeof("ROM") - 1,
+        },
+    },
+    .rom = "ROM",
+    .boot_fw_entry = {
+        .mel_index = 2,
+        .meas_index = LIBSPDM_MEASUREMENT_INDEX_HEM,
+        .measurement_block_dmtf_header = {
+            .dmtf_spec_measurement_value_type =
+                SPDM_MEASUREMENT_BLOCK_MEASUREMENT_TYPE_INFORMATIONAL |
+                SPDM_MEASUREMENT_BLOCK_MEASUREMENT_TYPE_RAW_BIT_STREAM,
+            .dmtf_spec_measurement_value_size = sizeof("Boot FW") - 1,
+        },
+    },
+    .boot_fw = "Boot FW",
+    .version_entry = {
+        .mel_index = 3,
+        .meas_index = LIBSPDM_MEASUREMENT_INDEX_HEM,
+        .measurement_block_dmtf_header = {
+            .dmtf_spec_measurement_value_type =
+                SPDM_MEASUREMENT_BLOCK_MEASUREMENT_TYPE_VERSION |
+                SPDM_MEASUREMENT_BLOCK_MEASUREMENT_TYPE_RAW_BIT_STREAM,
+            .dmtf_spec_measurement_value_size = sizeof(uint32_t),
+        },
+    },
+    .version = {0x0A, 0x03, 0x00, 0x01},
+};
+#endif /* (LIBSPDM_ENABLE_CAPABILITY_MEAS_CAP) || (LIBSPDM_ENABLE_CAPABILITY_MEL_CAP) */
 
 #if LIBSPDM_ENABLE_CAPABILITY_MEAS_CAP
-/**
- * Fill image hash measurement block.
- *
- * @return measurement block size.
- **/
-size_t libspdm_fill_measurement_image_hash_block (
-    bool use_bit_stream,
-    uint32_t measurement_hash_algo,
-    uint8_t measurements_index,
-    spdm_measurement_block_dmtf_t *measurement_block
-    )
+/* HEM uses HASH_EXTEND_MEASUREMENT (0x08), defined from SPDM 1.3. */
+static bool libspdm_tpm_hem_supported(spdm_version_number_t spdm_version)
 {
-    size_t hash_size;
-    void *buffer = NULL;
-    size_t buffer_size = 0;
+    return (spdm_version >> SPDM_VERSION_NUMBER_SHIFT_BIT) >= SPDM_MESSAGE_VERSION_13;
+}
 
-    hash_size = libspdm_get_measurement_hash_size(measurement_hash_algo);
-
-    if (use_bit_stream) {
-        LIBSPDM_DEBUG((LIBSPDM_DEBUG_ERROR, "use_bit_stream for image_hash_block for TPM device is not supported"));
-        return 0;
+static uint8_t libspdm_tpm_measurement_block_count(spdm_version_number_t spdm_version)
+{
+    if (libspdm_tpm_hem_supported(spdm_version)) {
+        return LIBSPDM_TPM_MEASUREMENT_BLOCK_COUNT;
     }
+    /* Drop the HEM block before SPDM 1.3 (reserved type 0x08). */
+    return (uint8_t)(LIBSPDM_TPM_MEASUREMENT_BLOCK_COUNT - 1);
+}
 
-    if (measurements_index == 0) {
-        return 0;
+static uint8_t libspdm_pcr_measurement_value_type(spdm_version_number_t spdm_version,
+                                                  uint8_t measurements_index)
+{
+    /* PFP defines PCR roles; these DMTF categories are this project's profile.
+     * Digest PCR values must use a DMTF type that allows bit 7 clear. Informational
+     * requires RAW_BIT_STREAM, which the Quote verifier rejects for PCR blocks.
+     * HASH_EXTEND_MEASUREMENT (0x08) is reserved before SPDM 1.3 (DSP0274 1.2.4 Table 45). */
+    static const uint8_t types_v13[LIBSPDM_TPM_PCR_COUNT] = {
+        SPDM_MEASUREMENT_BLOCK_MEASUREMENT_TYPE_IMMUTABLE_ROM, /* PCR 0 */
+        SPDM_MEASUREMENT_BLOCK_MEASUREMENT_TYPE_HARDWARE_CONFIGURATION, /* PCR 1 */
+        SPDM_MEASUREMENT_BLOCK_MEASUREMENT_TYPE_MUTABLE_FIRMWARE, /* PCR 2 */
+        SPDM_MEASUREMENT_BLOCK_MEASUREMENT_TYPE_FIRMWARE_CONFIGURATION, /* PCR 3 */
+        SPDM_MEASUREMENT_BLOCK_MEASUREMENT_TYPE_MUTABLE_FIRMWARE, /* PCR 4 */
+        SPDM_MEASUREMENT_BLOCK_MEASUREMENT_TYPE_FIRMWARE_CONFIGURATION, /* PCR 5 */
+        SPDM_MEASUREMENT_BLOCK_MEASUREMENT_TYPE_HASH_EXTEND_MEASUREMENT, /* PCR 6: vendor */
+        SPDM_MEASUREMENT_BLOCK_MEASUREMENT_TYPE_FIRMWARE_CONFIGURATION, /* PCR 7 */
+        SPDM_MEASUREMENT_BLOCK_MEASUREMENT_TYPE_HASH_EXTEND_MEASUREMENT, /* PCR 8..14: OS */
+        SPDM_MEASUREMENT_BLOCK_MEASUREMENT_TYPE_HASH_EXTEND_MEASUREMENT,
+        SPDM_MEASUREMENT_BLOCK_MEASUREMENT_TYPE_HASH_EXTEND_MEASUREMENT,
+        SPDM_MEASUREMENT_BLOCK_MEASUREMENT_TYPE_HASH_EXTEND_MEASUREMENT,
+        SPDM_MEASUREMENT_BLOCK_MEASUREMENT_TYPE_HASH_EXTEND_MEASUREMENT,
+        SPDM_MEASUREMENT_BLOCK_MEASUREMENT_TYPE_HASH_EXTEND_MEASUREMENT,
+        SPDM_MEASUREMENT_BLOCK_MEASUREMENT_TYPE_HASH_EXTEND_MEASUREMENT
+    };
+    static const uint8_t types_v12[LIBSPDM_TPM_PCR_COUNT] = {
+        SPDM_MEASUREMENT_BLOCK_MEASUREMENT_TYPE_IMMUTABLE_ROM, /* PCR 0 */
+        SPDM_MEASUREMENT_BLOCK_MEASUREMENT_TYPE_HARDWARE_CONFIGURATION, /* PCR 1 */
+        SPDM_MEASUREMENT_BLOCK_MEASUREMENT_TYPE_MUTABLE_FIRMWARE, /* PCR 2 */
+        SPDM_MEASUREMENT_BLOCK_MEASUREMENT_TYPE_FIRMWARE_CONFIGURATION, /* PCR 3 */
+        SPDM_MEASUREMENT_BLOCK_MEASUREMENT_TYPE_MUTABLE_FIRMWARE, /* PCR 4 */
+        SPDM_MEASUREMENT_BLOCK_MEASUREMENT_TYPE_FIRMWARE_CONFIGURATION, /* PCR 5 */
+        SPDM_MEASUREMENT_BLOCK_MEASUREMENT_TYPE_MUTABLE_FIRMWARE, /* PCR 6: vendor */
+        SPDM_MEASUREMENT_BLOCK_MEASUREMENT_TYPE_FIRMWARE_CONFIGURATION, /* PCR 7 */
+        SPDM_MEASUREMENT_BLOCK_MEASUREMENT_TYPE_MUTABLE_FIRMWARE, /* PCR 8..14: OS */
+        SPDM_MEASUREMENT_BLOCK_MEASUREMENT_TYPE_MUTABLE_FIRMWARE,
+        SPDM_MEASUREMENT_BLOCK_MEASUREMENT_TYPE_MUTABLE_FIRMWARE,
+        SPDM_MEASUREMENT_BLOCK_MEASUREMENT_TYPE_MUTABLE_FIRMWARE,
+        SPDM_MEASUREMENT_BLOCK_MEASUREMENT_TYPE_MUTABLE_FIRMWARE,
+        SPDM_MEASUREMENT_BLOCK_MEASUREMENT_TYPE_MUTABLE_FIRMWARE,
+        SPDM_MEASUREMENT_BLOCK_MEASUREMENT_TYPE_MUTABLE_FIRMWARE
+    };
+    const uint8_t *types;
+
+    if ((spdm_version >> SPDM_VERSION_NUMBER_SHIFT_BIT) >= SPDM_MESSAGE_VERSION_13) {
+        types = types_v13;
+    } else {
+        types = types_v12;
     }
+    return types[libspdm_tpm_measurement_pcr_index(measurements_index)];
+}
 
-    measurement_block->measurement_block_common_header
-    .index = measurements_index;
-    measurement_block->measurement_block_common_header
-    .measurement_specification =
+#define LIBSPDM_TPM_COLLECT_RETRIES 3
+/* PCRs reported by a GET_MEASUREMENTS: all for 0xFF, one for a PCR index, none otherwise. */
+static size_t libspdm_tpm_request_pcrs(uint8_t measurement_index, uint8_t *pcr_indices)
+{
+    uint8_t index;
+
+    if (measurement_index ==
+        SPDM_GET_MEASUREMENTS_REQUEST_MEASUREMENT_OPERATION_ALL_MEASUREMENTS) {
+        for (index = 0; index < LIBSPDM_TPM_PCR_COUNT; index++) {
+            pcr_indices[index] = index;
+        }
+        return LIBSPDM_TPM_PCR_COUNT;
+    }
+    if (libspdm_tpm_measurement_pcr_index(measurement_index) < LIBSPDM_TPM_PCR_COUNT) {
+        pcr_indices[0] = libspdm_tpm_measurement_pcr_index(measurement_index);
+        return 1;
+    }
+    return 0;
+}
+
+/* Leaf public key of the IAK certificate already published for this connection. Quotes are
+ * verified with this key so a rebound TPM IAK handle cannot be returned under the old slot. */
+static bool libspdm_tpm_get_provisioned_iak_public_key(const void *spdm_context,
+                                                       uint32_t *asym_algo, void **iak_public_key)
+{
+    const libspdm_context_t *context;
+    const uint8_t slot_id = LIBSPDM_TPM_IAK_SLOT_ID;
+    const uint8_t *chain;
+    size_t chain_size;
+    size_t header_size;
+    const uint8_t *leaf;
+    size_t leaf_size;
+
+    context = spdm_context;
+    if ((context == NULL) || (asym_algo == NULL) || (iak_public_key == NULL) ||
+        (slot_id >= SPDM_MAX_SLOT_COUNT)) {
+        return false;
+    }
+    *asym_algo = 0;
+    *iak_public_key = NULL;
+    chain = context->local_context.local_cert_chain_provision[slot_id];
+    chain_size = context->local_context.local_cert_chain_provision_size[slot_id];
+    header_size = sizeof(spdm_cert_chain_t) +
+                  libspdm_get_hash_size(context->connection_info.algorithm.base_hash_algo);
+    if ((chain == NULL) || (chain_size <= header_size)) {
+        return false;
+    }
+    return libspdm_x509_get_cert_from_cert_chain(chain + header_size, chain_size - header_size,
+                                                 -1, &leaf, &leaf_size) &&
+           libspdm_tpm_get_public_key_from_cert(leaf, leaf_size, asym_algo, iak_public_key);
+}
+
+/* Read the reported PCRs in one snapshot. Given a nonce (signed request on an OpaqueDataFmt1
+ * connection), also TPM2_Quote them with the
+ * restricted IAK (qualifyingData = requester nonce) and check, with the provisioned IAK
+ * certificate public key, that the Quote attests exactly the values that go into the measurement
+ * record. If a PCR is extended between the read and the Quote, the check fails and the collection
+ * is repeated, so the record and the Quote always describe the same PCR state. */
+static bool libspdm_tpm_collect_pcrs(void *spdm_context, uint32_t measurement_hash_algo,
+                                     const uint8_t *pcr_indices, size_t pcr_count,
+                                     const uint8_t *requester_nonce, uint8_t *pcr_values,
+                                     size_t pcr_values_size)
+{
+    uint8_t *opaque_buffer;
+    size_t opaque_capacity;
+    uint8_t *quote;
+    size_t quote_size;
+    size_t values_size;
+    size_t opaque_size;
+    void *iak_public_key;
+    uint32_t iak_asym_algo;
+    size_t attempt;
+    bool consistent;
+
+    if (!libspdm_tpm_device_init()) {
+        return false;
+    }
+    /* The Quote is written straight into the response OpaqueData buffer and encoded in place. */
+    opaque_buffer = NULL;
+    opaque_capacity = 0;
+    if (requester_nonce != NULL) {
+        opaque_buffer = libspdm_get_measurement_collection_opaque_buffer(spdm_context,
+                                                                         &opaque_capacity);
+        opaque_capacity &= ~(size_t)3;
+        if ((opaque_buffer == NULL) ||
+            (opaque_capacity <= LIBSPDM_TPM_QUOTE_OPAQUE_QUOTE_OFFSET)) {
+            return false;
+        }
+    }
+    if ((requester_nonce != NULL) &&
+        !libspdm_tpm_is_restricted_signing_key(LIBSPDM_TPM_HANDLE_IAK)) {
+        LIBSPDM_DEBUG((LIBSPDM_DEBUG_ERROR, "IAK %s is not a restricted fixedTPM signing key\n",
+                       LIBSPDM_TPM_HANDLE_IAK));
+        return false;
+    }
+    iak_public_key = NULL;
+    iak_asym_algo = 0;
+    if ((requester_nonce != NULL) &&
+        !libspdm_tpm_get_provisioned_iak_public_key(spdm_context, &iak_asym_algo,
+                                                    &iak_public_key)) {
+        LIBSPDM_DEBUG((LIBSPDM_DEBUG_ERROR,
+                       "IAK slot %d has no provisioned certificate public key\n",
+                       LIBSPDM_TPM_IAK_SLOT_ID));
+        return false;
+    }
+    for (attempt = 0; attempt < LIBSPDM_TPM_COLLECT_RETRIES; attempt++) {
+        values_size = pcr_values_size;
+        if (!libspdm_tpm_read_pcrs(measurement_hash_algo, pcr_indices, pcr_count,
+                                   pcr_values, &values_size)) {
+            LIBSPDM_DEBUG((LIBSPDM_DEBUG_ERROR, "failed to read PCRs from TPM\n"));
+            libspdm_asym_free(iak_asym_algo, iak_public_key);
+            return false;
+        }
+        if (requester_nonce == NULL) {
+            return true;
+        }
+
+        quote = opaque_buffer + LIBSPDM_TPM_QUOTE_OPAQUE_QUOTE_OFFSET;
+        quote_size = opaque_capacity - LIBSPDM_TPM_QUOTE_OPAQUE_QUOTE_OFFSET;
+        if (!libspdm_tpm_quote(LIBSPDM_TPM_HANDLE_IAK, measurement_hash_algo, pcr_indices,
+                               pcr_count, requester_nonce, SPDM_NONCE_SIZE, quote, &quote_size)) {
+            LIBSPDM_DEBUG((LIBSPDM_DEBUG_ERROR, "TPM2_Quote with IAK %s failed\n",
+                           LIBSPDM_TPM_HANDLE_IAK));
+            libspdm_asym_free(iak_asym_algo, iak_public_key);
+            return false;
+        }
+        consistent = libspdm_tpm_verify_quote_pcrs(iak_public_key, quote, quote_size,
+                                                   requester_nonce, SPDM_NONCE_SIZE,
+                                                   measurement_hash_algo, pcr_indices, pcr_count,
+                                                   pcr_values, values_size);
+        if (consistent) {
+            opaque_size = opaque_capacity;
+            libspdm_asym_free(iak_asym_algo, iak_public_key);
+            return libspdm_tpm_quote_opaque_encode(LIBSPDM_TPM_IAK_SLOT_ID, quote, quote_size,
+                                                   opaque_buffer, &opaque_size) &&
+                   !LIBSPDM_STATUS_IS_ERROR(libspdm_set_measurement_collection_opaque_size(
+                                                spdm_context, opaque_size));
+        }
+        LIBSPDM_DEBUG((LIBSPDM_DEBUG_INFO, "PCRs changed during TPM2_Quote, collect again\n"));
+    }
+    libspdm_asym_free(iak_asym_algo, iak_public_key);
+    LIBSPDM_DEBUG((LIBSPDM_DEBUG_ERROR, "no consistent PCR snapshot for TPM2_Quote\n"));
+    return false;
+}
+
+/* Negotiated connection may carry Quotes: local support, multi-key DIGESTS, OpaqueDataFmt1. */
+static bool libspdm_tpm_quote_surface_negotiated(const void *spdm_context,
+                                                 spdm_version_number_t spdm_version)
+{
+    const libspdm_context_t *context;
+
+    context = spdm_context;
+    return (context != NULL) &&
+           (context->local_context.local_tpm_quote_support != 0) &&
+           context->connection_info.multi_key_conn_rsp &&
+           libspdm_tpm_quote_opaque_format_supported(
+        spdm_version, context->connection_info.algorithm.other_params_support);
+}
+
+/* Quote surface is negotiated and the responder still has at least two distinct SPDM
+ * authentication keys. The restricted IAK is Quote-only and does not count toward
+ * DSP0274 MULTI_KEY_CAP authentication keys. */
+static bool libspdm_tpm_quote_profile_active(const void *spdm_context,
+                                             spdm_version_number_t spdm_version)
+{
+    const libspdm_context_t *context;
+
+    context = spdm_context;
+    return libspdm_tpm_quote_surface_negotiated(spdm_context, spdm_version) &&
+           (libspdm_tpm_responder_auth_key_count(
+                context->connection_info.algorithm.base_hash_algo,
+                context->connection_info.algorithm.base_asym_algo) >= 2);
+}
+
+/* IAK slot has the certificate and evidence-only metadata that DIGESTS will publish. */
+static bool libspdm_tpm_iak_evidence_ready(const void *spdm_context)
+{
+    const libspdm_context_t *context;
+    uint8_t slot_id;
+
+    context = spdm_context;
+    slot_id = LIBSPDM_TPM_IAK_SLOT_ID;
+    if ((context == NULL) || (slot_id >= SPDM_MAX_SLOT_COUNT)) {
+        return false;
+    }
+    return ((context->local_context.local_supported_slot_mask & (1u << slot_id)) != 0) &&
+           (context->local_context.local_cert_chain_provision[slot_id] != NULL) &&
+           (context->local_context.local_cert_chain_provision_size[slot_id] != 0) &&
+           (context->local_context.local_key_pair_id[slot_id] != 0) &&
+           ((context->local_context.local_cert_info[slot_id] & SPDM_CERTIFICATE_INFO_CERT_MODEL_MASK) ==
+            SPDM_CERTIFICATE_INFO_CERT_MODEL_GENERIC_CERT) &&
+           (context->local_context.local_key_usage_bit_mask[slot_id] ==
+            SPDM_KEY_USAGE_BIT_MASK_STANDARDS_KEY_USE);
+}
+
+static size_t libspdm_fill_pcr_block(spdm_version_number_t spdm_version,
+                                     uint8_t measurements_index, size_t hash_size,
+                                     const uint8_t *pcr_value,
+                                     spdm_measurement_block_dmtf_t *measurement_block)
+{
+    measurement_block->measurement_block_common_header.index = measurements_index;
+    measurement_block->measurement_block_common_header.measurement_specification =
         SPDM_MEASUREMENT_SPECIFICATION_DMTF;
-
-    measurement_block->measurement_block_dmtf_header
-    .dmtf_spec_measurement_value_type =
-        (measurements_index - 1);
-    measurement_block->measurement_block_dmtf_header
-    .dmtf_spec_measurement_value_size =
+    measurement_block->measurement_block_dmtf_header.dmtf_spec_measurement_value_type =
+        libspdm_pcr_measurement_value_type(spdm_version, measurements_index);
+    measurement_block->measurement_block_dmtf_header.dmtf_spec_measurement_value_size =
         (uint16_t)hash_size;
-
-    measurement_block->measurement_block_common_header
-    .measurement_size =
-        (uint16_t)(sizeof(spdm_measurement_block_dmtf_header_t) +
-                   (uint16_t)hash_size);
-
-    buffer = (uint8_t*)(measurement_block + 1);
-    buffer_size = hash_size;
-    if (!libspdm_tpm_read_pcr(measurement_hash_algo, (uint32_t)(measurements_index - 1), buffer, &buffer_size)) {
-        LIBSPDM_DEBUG((LIBSPDM_DEBUG_ERROR, "failed to read pcr from TPM"));
-        return 0;
-    }
-
-    if (buffer_size != hash_size) {
-        LIBSPDM_DEBUG((LIBSPDM_DEBUG_ERROR, "hash_size (%d) != buffer_size (%d)\n", (int)hash_size, (int)buffer_size));
-        return 0;
-    }
-
+    measurement_block->measurement_block_common_header.measurement_size =
+        (uint16_t)(sizeof(spdm_measurement_block_dmtf_header_t) + hash_size);
+    libspdm_copy_mem(measurement_block + 1, hash_size, pcr_value, hash_size);
     return sizeof(spdm_measurement_block_dmtf_t) + hash_size;
 }
 
@@ -203,8 +416,8 @@ size_t libspdm_fill_measurement_hem_block (
     )
 {
     size_t hash_size;
-    spdm_measurement_extension_log_dmtf_t *measurement_extension_log;
-    spdm_mel_entry_dmtf_t *mel_entry;
+    const spdm_measurement_extension_log_dmtf_t *measurement_extension_log;
+    const spdm_mel_entry_dmtf_t *mel_entry;
     uint32_t index;
     uint8_t *verify_hem;
 
@@ -212,15 +425,13 @@ size_t libspdm_fill_measurement_hem_block (
         return 0;
     }
 
-    libspdm_generate_mel(measurement_hash_algo);
-
     hash_size = libspdm_get_measurement_hash_size(measurement_hash_algo);
     if (measurement_block == NULL) {
         return sizeof(spdm_measurement_block_dmtf_t) + hash_size;
     }
 
     /*MEL*/
-    measurement_extension_log = (spdm_measurement_extension_log_dmtf_t *)m_libspdm_mel;
+    measurement_extension_log = &m_libspdm_tpm_sample_mel.header;
 
     /*generate measurement block*/
     measurement_block->measurement_block_common_header
@@ -247,8 +458,7 @@ size_t libspdm_fill_measurement_hem_block (
     }
 
     libspdm_zero_mem(verify_hem, measurement_extension_log->mel_entries_len + hash_size);
-    mel_entry = (spdm_mel_entry_dmtf_t *)((uint8_t *)measurement_extension_log +
-                                          sizeof(spdm_measurement_extension_log_dmtf_t));
+    mel_entry = &m_libspdm_tpm_sample_mel.rom_entry;
     for (index = 0; index < measurement_extension_log->number_of_entries; index++) {
         libspdm_copy_mem(
             verify_hem + hash_size,
@@ -267,8 +477,8 @@ size_t libspdm_fill_measurement_hem_block (
             free(verify_hem);
             return 0;
         }
-        mel_entry = (spdm_mel_entry_dmtf_t *)
-                    ((uint8_t *)mel_entry + sizeof(spdm_mel_entry_dmtf_t)+
+        mel_entry = (const spdm_mel_entry_dmtf_t *)
+                    ((const uint8_t *)mel_entry + sizeof(spdm_mel_entry_dmtf_t) +
                      mel_entry->measurement_block_dmtf_header.dmtf_spec_measurement_value_size);
     }
 
@@ -396,6 +606,11 @@ libspdm_return_t libspdm_measurement_collection(
     size_t total_size_needed;
     bool use_bit_stream;
     size_t measurement_block_size;
+    uint8_t pcr_indices[LIBSPDM_TPM_PCR_COUNT];
+    uint8_t pcr_values[LIBSPDM_TPM_PCR_COUNT * LIBSPDM_MAX_HASH_SIZE];
+    size_t pcr_count;
+    const uint8_t *quote_nonce;
+    bool quote_profile_active;
 
     if ((measurement_specification != SPDM_MEASUREMENT_SPECIFICATION_DMTF) ||
         (measurement_hash_algo == 0)) {
@@ -415,6 +630,21 @@ libspdm_return_t libspdm_measurement_collection(
     hash_size = libspdm_get_measurement_hash_size(measurement_hash_algo);
     LIBSPDM_ASSERT(hash_size != 0);
 
+    pcr_count = libspdm_tpm_request_pcrs(measurements_index, pcr_indices);
+    quote_profile_active = (requester_nonce != NULL) && (pcr_count != 0) &&
+                           libspdm_tpm_quote_profile_active(spdm_context, spdm_version);
+    quote_nonce = (quote_profile_active && libspdm_tpm_iak_evidence_ready(spdm_context)) ?
+                  requester_nonce : NULL;
+    /* Signed PCR on a Quote-capable connection that still publishes the IAK must produce a
+     * Quote. Losing the second authentication key must not silently omit OpaqueData. */
+    if ((requester_nonce != NULL) && (pcr_count != 0) &&
+        libspdm_tpm_quote_surface_negotiated(spdm_context, spdm_version) &&
+        libspdm_tpm_iak_evidence_ready(spdm_context) && (quote_nonce == NULL)) {
+        LIBSPDM_DEBUG((LIBSPDM_DEBUG_ERROR,
+                       "TPM Quote required but authentication keys are insufficient\n"));
+        return LIBSPDM_STATUS_MEAS_INTERNAL_ERROR;
+    }
+
     use_bit_stream = false;
     if ((measurement_hash_algo == SPDM_ALGORITHMS_MEASUREMENT_HASH_ALGO_RAW_BIT_STREAM_ONLY) ||
         ((request_attribute & SPDM_GET_MEASUREMENTS_REQUEST_ATTRIBUTES_RAW_BIT_STREAM_REQUESTED) !=
@@ -424,7 +654,7 @@ libspdm_return_t libspdm_measurement_collection(
 
     if (measurements_index ==
         SPDM_GET_MEASUREMENTS_REQUEST_MEASUREMENT_OPERATION_TOTAL_NUMBER_OF_MEASUREMENTS) {
-        *measurements_count = LIBSPDM_MEASUREMENT_BLOCK_NUMBER;
+        *measurements_count = libspdm_tpm_measurement_block_count(spdm_version);
         goto successful_return;
     } else if (measurements_index ==
                SPDM_GET_MEASUREMENTS_REQUEST_MEASUREMENT_OPERATION_ALL_MEASUREMENTS) {
@@ -434,20 +664,22 @@ libspdm_return_t libspdm_measurement_collection(
          * hash values, otherwise HASH_NUMBER raw bitstream values.*/
         if (!use_bit_stream) {
             total_size_needed =
-                LIBSPDM_MEASUREMENT_BLOCK_HASH_NUMBER *
+                LIBSPDM_TPM_MEASUREMENT_HASH_BLOCK_COUNT *
                 (sizeof(spdm_measurement_block_dmtf_t) + hash_size);
         } else {
             total_size_needed =
-                LIBSPDM_MEASUREMENT_BLOCK_HASH_NUMBER *
+                LIBSPDM_TPM_MEASUREMENT_HASH_BLOCK_COUNT *
                 (sizeof(spdm_measurement_block_dmtf_t) + LIBSPDM_MEASUREMENT_RAW_DATA_SIZE);
         }
         /* Next one - SVN is always raw bitstream data.*/
         total_size_needed +=
             (sizeof(spdm_measurement_block_dmtf_t) +
              sizeof(spdm_measurements_secure_version_number_t));
-        /* Next one - HEM is always digest data.*/
-        total_size_needed +=
-            (sizeof(spdm_measurement_block_dmtf_t) + hash_size);
+        /* Next one - HEM digest only when HASH_EXTEND is defined (SPDM 1.3+). */
+        if (libspdm_tpm_hem_supported(spdm_version)) {
+            total_size_needed +=
+                (sizeof(spdm_measurement_block_dmtf_t) + hash_size);
+        }
         /* Next one - manifest is always raw bitstream data.*/
         total_size_needed +=
             (sizeof(spdm_measurement_block_dmtf_t) + LIBSPDM_MEASUREMENT_MANIFEST_SIZE);
@@ -455,24 +687,35 @@ libspdm_return_t libspdm_measurement_collection(
         total_size_needed +=
             (sizeof(spdm_measurement_block_dmtf_t) + sizeof(spdm_measurements_device_mode_t));
 
-        LIBSPDM_ASSERT(total_size_needed <= *measurements_size);
         if (total_size_needed > *measurements_size) {
             return LIBSPDM_STATUS_BUFFER_TOO_SMALL;
         }
 
+        if (use_bit_stream) {
+            return LIBSPDM_STATUS_MEAS_INTERNAL_ERROR;
+        }
+        /* Profile on + signed PCR request requires a published IAK slot before Quoting.
+         * Total-number / SVN / non-PCR signed queries are not gated here. */
+        if (quote_profile_active && (quote_nonce == NULL)) {
+            LIBSPDM_DEBUG((LIBSPDM_DEBUG_ERROR,
+                           "TPM Quote enabled but IAK slot %d is not ready\n",
+                           LIBSPDM_TPM_IAK_SLOT_ID));
+            return LIBSPDM_STATUS_MEAS_INTERNAL_ERROR;
+        }
+        if (!libspdm_tpm_collect_pcrs(spdm_context, measurement_hash_algo, pcr_indices, pcr_count,
+                                      quote_nonce, pcr_values, pcr_count * hash_size)) {
+            return LIBSPDM_STATUS_MEAS_INTERNAL_ERROR;
+        }
+
         *measurements_size = total_size_needed;
-        *measurements_count = LIBSPDM_MEASUREMENT_BLOCK_NUMBER;
+        *measurements_count = libspdm_tpm_measurement_block_count(spdm_version);
         measurement_block = measurements;
 
-        /* The first HASH_NUMBER blocks may be hash values or raw bitstream*/
-        for (index = 1; index <= LIBSPDM_MEASUREMENT_BLOCK_HASH_NUMBER; index++) {
-            measurement_block_size = libspdm_fill_measurement_image_hash_block (use_bit_stream,
-                                                                                measurement_hash_algo,
-                                                                                index,
-                                                                                measurement_block);
-            if (measurement_block_size == 0) {
-                return LIBSPDM_STATUS_MEAS_INTERNAL_ERROR;
-            }
+        /* PCR 0..14 from the snapshot the Quote attests */
+        for (index = 0; index < LIBSPDM_TPM_MEASUREMENT_HASH_BLOCK_COUNT; index++) {
+            measurement_block_size = libspdm_fill_pcr_block(
+                spdm_version, libspdm_tpm_pcr_measurement_index(index), hash_size,
+                pcr_values + index * hash_size, measurement_block);
             measurement_block = (void *)((uint8_t *)measurement_block + measurement_block_size);
         }
         /* Next one - SVN is always raw bitstream data.*/
@@ -480,10 +723,13 @@ libspdm_return_t libspdm_measurement_collection(
             measurement_block_size = libspdm_fill_measurement_svn_block (measurement_block);
             measurement_block = (void *)((uint8_t *)measurement_block + measurement_block_size);
         }
-        /* Next one - HEM is always digest data.*/
-        {
+        /* Next one - HEM digest only at SPDM 1.3+. */
+        if (libspdm_tpm_hem_supported(spdm_version)) {
             measurement_block_size = libspdm_fill_measurement_hem_block (measurement_block,
                                                                          measurement_hash_algo);
+            if (measurement_block_size == 0) {
+                return LIBSPDM_STATUS_MEAS_INTERNAL_ERROR;
+            }
             measurement_block = (void *)((uint8_t *)measurement_block + measurement_block_size);
         }
         /* Next one - manifest is always raw bitstream data.*/
@@ -500,7 +746,7 @@ libspdm_return_t libspdm_measurement_collection(
         goto successful_return;
     } else {
         /* One Index */
-        if (measurements_index <= LIBSPDM_MEASUREMENT_BLOCK_HASH_NUMBER) {
+        if (libspdm_tpm_measurement_pcr_index(measurements_index) < LIBSPDM_TPM_PCR_COUNT) {
             if (!use_bit_stream) {
                 total_size_needed =
                     sizeof(spdm_measurement_block_dmtf_t) +
@@ -510,27 +756,35 @@ libspdm_return_t libspdm_measurement_collection(
                     sizeof(spdm_measurement_block_dmtf_t) +
                     LIBSPDM_MEASUREMENT_RAW_DATA_SIZE;
             }
-            LIBSPDM_ASSERT(total_size_needed <= *measurements_size);
             if (total_size_needed > *measurements_size) {
                 return LIBSPDM_STATUS_BUFFER_TOO_SMALL;
+            }
+
+            if (use_bit_stream) {
+                return LIBSPDM_STATUS_MEAS_INTERNAL_ERROR;
+            }
+            if (quote_profile_active && (quote_nonce == NULL)) {
+                LIBSPDM_DEBUG((LIBSPDM_DEBUG_ERROR,
+                               "TPM Quote enabled but IAK slot %d is not ready\n",
+                               LIBSPDM_TPM_IAK_SLOT_ID));
+                return LIBSPDM_STATUS_MEAS_INTERNAL_ERROR;
+            }
+            if (!libspdm_tpm_collect_pcrs(spdm_context, measurement_hash_algo, pcr_indices,
+                                          pcr_count, quote_nonce, pcr_values,
+                                          pcr_count * hash_size)) {
+                return LIBSPDM_STATUS_MEAS_INTERNAL_ERROR;
             }
 
             *measurements_count = 1;
             *measurements_size = total_size_needed;
 
             measurement_block = measurements;
-            measurement_block_size = libspdm_fill_measurement_image_hash_block (use_bit_stream,
-                                                                                measurement_hash_algo,
-                                                                                measurements_index,
-                                                                                measurement_block);
-            if (measurement_block_size == 0) {
-                return LIBSPDM_STATUS_MEAS_INTERNAL_ERROR;
-            }
+            libspdm_fill_pcr_block(spdm_version, measurements_index, hash_size, pcr_values,
+                                   measurement_block);
         } else if (measurements_index == LIBSPDM_MEASUREMENT_INDEX_SVN) {
             total_size_needed =
                 sizeof(spdm_measurement_block_dmtf_t) +
                 sizeof(spdm_measurements_secure_version_number_t);
-            LIBSPDM_ASSERT(total_size_needed <= *measurements_size);
             if (total_size_needed > *measurements_size) {
                 return LIBSPDM_STATUS_BUFFER_TOO_SMALL;
             }
@@ -544,9 +798,12 @@ libspdm_return_t libspdm_measurement_collection(
                 return LIBSPDM_STATUS_MEAS_INTERNAL_ERROR;
             }
         } else if (measurements_index == LIBSPDM_MEASUREMENT_INDEX_HEM) {
+            if (!libspdm_tpm_hem_supported(spdm_version)) {
+                *measurements_count = 0;
+                return LIBSPDM_STATUS_MEAS_INVALID_INDEX;
+            }
             total_size_needed =
                 sizeof(spdm_measurement_block_dmtf_t) + hash_size;
-            LIBSPDM_ASSERT(total_size_needed <= *measurements_size);
             if (total_size_needed > *measurements_size) {
                 return LIBSPDM_STATUS_BUFFER_TOO_SMALL;
             }
@@ -565,7 +822,6 @@ libspdm_return_t libspdm_measurement_collection(
             total_size_needed =
                 sizeof(spdm_measurement_block_dmtf_t) +
                 LIBSPDM_MEASUREMENT_MANIFEST_SIZE;
-            LIBSPDM_ASSERT(total_size_needed <= *measurements_size);
             if (total_size_needed > *measurements_size) {
                 return LIBSPDM_STATUS_BUFFER_TOO_SMALL;
             }
@@ -582,7 +838,6 @@ libspdm_return_t libspdm_measurement_collection(
             total_size_needed =
                 sizeof(spdm_measurement_block_dmtf_t) +
                 sizeof(spdm_measurements_device_mode_t);
-            LIBSPDM_ASSERT(total_size_needed <= *measurements_size);
             if (total_size_needed > *measurements_size) {
                 return LIBSPDM_STATUS_BUFFER_TOO_SMALL;
             }
@@ -616,6 +871,8 @@ successful_return:
     return LIBSPDM_STATUS_SUCCESS;
 }
 
+/* Test harness hook shared with the sample secret lib. Quote OpaqueData is filled during
+ * measurement collection; this callback only supplies the optional trailing opaque payload. */
 size_t libspdm_secret_lib_meas_opaque_data_size;
 
 bool libspdm_measurement_opaque_data(
@@ -645,10 +902,10 @@ bool libspdm_measurement_opaque_data(
         }
     }
 
+    /* Raw trailing sample opaque (not OpaqueDataFmt1). */
     *opaque_data_size = libspdm_secret_lib_meas_opaque_data_size;
 
-    for (index = 0; index < *opaque_data_size; index++)
-    {
+    for (index = 0; index < *opaque_data_size; index++) {
         ((uint8_t *)opaque_data)[index] = (uint8_t)index;
     }
 
@@ -797,8 +1054,6 @@ bool libspdm_measurement_extension_log_collection(
     void **spdm_mel,
     size_t *spdm_mel_size)
 {
-    spdm_measurement_extension_log_dmtf_t *measurement_extension_log;
-
     if ((measurement_specification !=
          SPDM_MEASUREMENT_SPECIFICATION_DMTF) ||
         (mel_specification != SPDM_MEL_SPECIFICATION_DMTF) ||
@@ -806,12 +1061,8 @@ bool libspdm_measurement_extension_log_collection(
         return false;
     }
 
-    libspdm_generate_mel(measurement_hash_algo);
-
-    measurement_extension_log = (spdm_measurement_extension_log_dmtf_t *)m_libspdm_mel;
-    *spdm_mel = (spdm_measurement_extension_log_dmtf_t *)m_libspdm_mel;
-    *spdm_mel_size = (size_t)(measurement_extension_log->mel_entries_len) +
-                     sizeof(spdm_measurement_extension_log_dmtf_t);
+    *spdm_mel = (void *)(size_t)&m_libspdm_tpm_sample_mel;
+    *spdm_mel_size = sizeof(m_libspdm_tpm_sample_mel);
     return true;
 }
 #endif /* LIBSPDM_ENABLE_CAPABILITY_MEL_CAP */

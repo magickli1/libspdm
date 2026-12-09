@@ -175,7 +175,7 @@ bool libspdm_gen_csr_without_reset(uint32_t base_hash_algo, uint32_t base_asym_a
 
 cleanup:
     if (context != NULL) {
-        libspdm_asym_free(base_asym_algo, context);
+        libspdm_tpm_free_key_context(context);
     }
     if (cert != NULL) {
         free(cert);

@@ -65,7 +65,9 @@ jobs:
             -DTARGET=${{ matrix.target }} \
             -DCRYPTO=openssl \
             -DDEVICE=tpm \
-            -DLIBSPDM_TPM_SUPPORT=ON
+            -DLIBSPDM_TPM_SUPPORT=ON \
+            -DLIBSPDM_TPM_RESPONDER_HANDLES="0x81000021;0x81000021;0x81000022" \
+            -DLIBSPDM_TPM_RESPONDER_CERTCHAINS="0x1500021;0x1500021;0x1500024"
 
       - name: Build
         run: |
