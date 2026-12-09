@@ -410,3 +410,25 @@ Enumeration value used for the `libspdm_set_data` and/or `libspdm_get_data` func
     - `LIBSPDM_DATA_LOCATION_SESSION`
         - Shall be set from `libspdm_encap_flow_handler_func` while that session's
           `encap_flow_type` is `LIBSPDM_ENCAP_FLOW_SESS_MUT_AUTH`.
+
+---
+### libspdm_get_measurement_collection_opaque_buffer / libspdm_set_measurement_collection_opaque_size
+
+### Description
+Let `libspdm_measurement_collection()` return the OpaqueData of the MEASUREMENTS response it is
+collecting for, for example a TPM Quote over the reported PCRs. Available when
+`LIBSPDM_MEAS_COLLECTION_OPAQUE_SUPPORT` is 1 (the default with `LIBSPDM_TPM_SUPPORT` and MEAS_CAP).
+
+```
+void *libspdm_get_measurement_collection_opaque_buffer(void *spdm_context, size_t *capacity);
+libspdm_return_t libspdm_set_measurement_collection_opaque_size(void *spdm_context, size_t size);
+```
+
+### Details
+- Both functions work only while the Responder is inside `libspdm_measurement_collection()`.
+  Elsewhere the buffer is NULL and setting a size returns `LIBSPDM_STATUS_INVALID_STATE_LOCAL`.
+- The data must be one complete OpaqueDataFmt1 general opaque data table. Once its size is
+  committed, it becomes the response OpaqueData and `libspdm_measurement_opaque_data()` is not
+  called.
+- libspdm returns an `Unspecified` error instead of the response if the connection did not
+  negotiate OpaqueDataFmt1 at SPDM 1.2 or later, or if the table is malformed.

@@ -3290,3 +3290,35 @@ void libspdm_register_event_callback(void *context,
     spdm_context->process_event = process_event_func;
 }
 #endif /* LIBSPDM_EVENT_RECIPIENT_SUPPORT */
+
+#if LIBSPDM_MEAS_COLLECTION_OPAQUE_SUPPORT
+void *libspdm_get_measurement_collection_opaque_buffer(void *spdm_context, size_t *capacity)
+{
+    libspdm_context_t *context;
+
+    context = spdm_context;
+    if (capacity != NULL) {
+        *capacity = 0;
+    }
+    if ((context == NULL) || (capacity == NULL) || (context->measurement_opaque_output == NULL)) {
+        return NULL;
+    }
+    *capacity = context->measurement_opaque_output->capacity;
+    return context->measurement_opaque_output->buffer;
+}
+
+libspdm_return_t libspdm_set_measurement_collection_opaque_size(void *spdm_context, size_t size)
+{
+    libspdm_context_t *context;
+
+    context = spdm_context;
+    if ((context == NULL) || (context->measurement_opaque_output == NULL)) {
+        return LIBSPDM_STATUS_INVALID_STATE_LOCAL;
+    }
+    if (size > context->measurement_opaque_output->capacity) {
+        return LIBSPDM_STATUS_BUFFER_TOO_SMALL;
+    }
+    context->measurement_opaque_output->size = size;
+    return LIBSPDM_STATUS_SUCCESS;
+}
+#endif /* LIBSPDM_MEAS_COLLECTION_OPAQUE_SUPPORT */

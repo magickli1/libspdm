@@ -1169,6 +1169,38 @@ typedef void (*libspdm_meas_log_reset_callback_func)(
     const uint32_t *session_id);
 #endif /* LIBSPDM_ENABLE_CAPABILITY_MEAS_CAP */
 
+#if LIBSPDM_MEAS_COLLECTION_OPAQUE_SUPPORT
+/**
+ * Return the buffer in which libspdm_measurement_collection() may place the OpaqueData of the
+ * MEASUREMENTS response it is collecting for.
+ *
+ * Valid only while the Responder is inside libspdm_measurement_collection(). The data written
+ * there must be one complete OpaqueDataFmt1 general opaque data table and is committed with
+ * libspdm_set_measurement_collection_opaque_size(). When committed, it is the response
+ * OpaqueData and libspdm_measurement_opaque_data() is not called. libspdm rejects the response
+ * if the connection did not negotiate OpaqueDataFmt1 at SPDM 1.2 or later, or if the table is
+ * malformed.
+ *
+ * @param  spdm_context  A pointer to the SPDM context.
+ * @param  capacity      On output, the size of the buffer in bytes, or 0.
+ *
+ * @return The buffer, or NULL outside libspdm_measurement_collection().
+ **/
+void *libspdm_get_measurement_collection_opaque_buffer(void *spdm_context, size_t *capacity);
+
+/**
+ * Commit the size of the OpaqueData written to libspdm_get_measurement_collection_opaque_buffer().
+ *
+ * @param  spdm_context  A pointer to the SPDM context.
+ * @param  size          Size in bytes. 0 withdraws the OpaqueData.
+ *
+ * @retval LIBSPDM_STATUS_SUCCESS            The size was committed.
+ * @retval LIBSPDM_STATUS_INVALID_STATE_LOCAL Not inside libspdm_measurement_collection().
+ * @retval LIBSPDM_STATUS_BUFFER_TOO_SMALL   size exceeds the buffer capacity.
+ **/
+libspdm_return_t libspdm_set_measurement_collection_opaque_size(void *spdm_context, size_t size);
+#endif /* LIBSPDM_MEAS_COLLECTION_OPAQUE_SUPPORT */
+
 #ifdef __cplusplus
 }
 #endif
