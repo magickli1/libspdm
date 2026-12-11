@@ -377,6 +377,13 @@ size_t libspdm_fill_measurement_device_mode_block (
     return sizeof(spdm_measurement_block_dmtf_t) + sizeof(device_mode);
 }
 
+#if LIBSPDM_MEAS_COLLECTION_OPAQUE_SUPPORT
+/* Test hook: when non-NULL, libspdm_measurement_collection() returns this OpaqueData through
+ * libspdm_set_measurement_collection_opaque_size(), as the TPM backend does with a Quote. */
+const void *g_libspdm_meas_collection_opaque_data = NULL;
+size_t g_libspdm_meas_collection_opaque_data_size = 0;
+#endif
+
 bool g_check_measurement_request_context = false;
 uint64_t g_measurement_request_context;
 
@@ -609,6 +616,26 @@ libspdm_return_t libspdm_measurement_collection(
     }
 
 successful_return:
+#if LIBSPDM_MEAS_COLLECTION_OPAQUE_SUPPORT
+    if (g_libspdm_meas_collection_opaque_data != NULL) {
+        void *opaque_buffer;
+        size_t opaque_capacity;
+
+        opaque_buffer = libspdm_get_measurement_collection_opaque_buffer(spdm_context,
+                                                                         &opaque_capacity);
+        if ((opaque_buffer == NULL) ||
+            (g_libspdm_meas_collection_opaque_data_size > opaque_capacity)) {
+            return LIBSPDM_STATUS_MEAS_INTERNAL_ERROR;
+        }
+        libspdm_copy_mem(opaque_buffer, opaque_capacity, g_libspdm_meas_collection_opaque_data,
+                         g_libspdm_meas_collection_opaque_data_size);
+        if (LIBSPDM_STATUS_IS_ERROR(libspdm_set_measurement_collection_opaque_size(
+                                        spdm_context,
+                                        g_libspdm_meas_collection_opaque_data_size))) {
+            return LIBSPDM_STATUS_MEAS_INTERNAL_ERROR;
+        }
+    }
+#endif
     if ((content_changed != NULL) &&
         ((spdm_version >> SPDM_VERSION_NUMBER_SHIFT_BIT) >= SPDM_MESSAGE_VERSION_12)) {
         /* return content change*/

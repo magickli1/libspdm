@@ -410,3 +410,54 @@ Enumeration value used for the `libspdm_set_data` and/or `libspdm_get_data` func
     - `LIBSPDM_DATA_LOCATION_SESSION`
         - Shall be set from `libspdm_encap_flow_handler_func` while that session's
           `encap_flow_type` is `LIBSPDM_ENCAP_FLOW_SESS_MUT_AUTH`.
+
+---
+### libspdm_get_verify_spdm_cert_chain_func / libspdm_get_peer_used_cert_chain_hash / libspdm_verify_peer_cert_chain_authority
+
+### Description
+Let a Requester that verifies extra certificates itself, for example a TPM attestation key, use
+the same state as the SPDM authentication.
+
+```
+libspdm_verify_spdm_cert_chain_func libspdm_get_verify_spdm_cert_chain_func(void *spdm_context);
+bool libspdm_get_peer_used_cert_chain_hash(void *spdm_context, uint8_t slot_id,
+                                           void *hash, size_t *hash_size);
+bool libspdm_verify_peer_cert_chain_authority(void *spdm_context,
+                                              const void *cert_chain_buffer,
+                                              size_t cert_chain_buffer_size,
+                                              const void **trust_anchor,
+                                              size_t *trust_anchor_size);
+```
+
+### Details
+- `libspdm_get_verify_spdm_cert_chain_func` returns the function registered with
+  `libspdm_register_verify_spdm_cert_chain_func`, or NULL, so that a verifier swapped in for one
+  `GET_CERTIFICATE` can be restored afterwards.
+- `libspdm_get_peer_used_cert_chain_hash` returns the BaseHashAlgo hash of the chain, including the
+  `spdm_cert_chain_t` header, whose leaf key verifies responses signed with the slot. It works
+  with and without `LIBSPDM_RECORD_TRANSCRIPT_DATA_SUPPORT`.
+- `libspdm_verify_peer_cert_chain_authority` is the root check of the default `GET_CERTIFICATE`
+  verification: the chain must be issued by a root provisioned with
+  `LIBSPDM_DATA_PEER_PUBLIC_ROOT_CERT`. It requires `LIBSPDM_CERT_PARSE_SUPPORT`.
+
+---
+### libspdm_get_measurement_collection_opaque_buffer / libspdm_set_measurement_collection_opaque_size
+
+### Description
+Let `libspdm_measurement_collection()` return the OpaqueData of the MEASUREMENTS response it is
+collecting for, for example a TPM Quote over the reported PCRs. Available when
+`LIBSPDM_MEAS_COLLECTION_OPAQUE_SUPPORT` is 1 (the default with `LIBSPDM_TPM_SUPPORT` and MEAS_CAP).
+
+```
+void *libspdm_get_measurement_collection_opaque_buffer(void *spdm_context, size_t *capacity);
+libspdm_return_t libspdm_set_measurement_collection_opaque_size(void *spdm_context, size_t size);
+```
+
+### Details
+- Both functions work only while the Responder is inside `libspdm_measurement_collection()`.
+  Elsewhere the buffer is NULL and setting a size returns `LIBSPDM_STATUS_INVALID_STATE_LOCAL`.
+- The data must be one complete OpaqueDataFmt1 general opaque data table. Once its size is
+  committed, it becomes the response OpaqueData and `libspdm_measurement_opaque_data()` is not
+  called.
+- libspdm returns an `Unspecified` error instead of the response if the connection did not
+  negotiate OpaqueDataFmt1 at SPDM 1.2 or later, or if the table is malformed.
