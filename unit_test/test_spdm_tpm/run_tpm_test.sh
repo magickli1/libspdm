@@ -119,6 +119,34 @@ tpm2_load -C 0x81000000 -u "${TPM_DIR}/req.pub" -r "${TPM_DIR}/req.priv" -c "${T
 tpm2_evictcontrol -C o -c "${TPM_DIR}/req.ctx" 0x81000011
 tpm2_flushcontext -t
 
+echo "[INFO] Provisioning restricted IAK 0x81020001..."
+tpm2_createprimary -C e -g sha256 -G ecc256:ecdsa-sha256:null \
+    -a 'fixedtpm|fixedparent|sensitivedataorigin|userwithauth|restricted|sign' \
+    -c "${TPM_DIR}/iak.ctx"
+tpm2_evictcontrol -C o -c "${TPM_DIR}/iak.ctx" 0x81020001
+tpm2_flushcontext -t
+
+# Keep the RSA test IAK off the TCG IDevID leaf range.
+echo "[INFO] Provisioning restricted RSA-PSS test IAK 0x81020012..."
+tpm2_createprimary -C e -g sha256 -G rsa2048:rsapss-sha256:null \
+    -a 'fixedtpm|fixedparent|sensitivedataorigin|userwithauth|restricted|sign' \
+    -c "${TPM_DIR}/rsa_iak.ctx"
+tpm2_evictcontrol -C o -c "${TPM_DIR}/rsa_iak.ctx" 0x81020012
+tpm2_flushcontext -t
+
+# Distinct fixed signing schemes must not be grouped as interchangeable RSA keys.
+for scheme in rsassa rsapss; do
+    case "$scheme" in
+        rsassa) handle=0x81020004 ;;
+        rsapss) handle=0x81020005 ;;
+    esac
+    echo "[INFO] Provisioning $scheme signing test key $handle..."
+    tpm2_createprimary -C o -g sha256 -G "rsa2048:${scheme}-sha256:null" \
+        -a 'fixedtpm|fixedparent|sensitivedataorigin|userwithauth|sign' -c "${TPM_DIR}/rsa_sign.ctx"
+    tpm2_evictcontrol -C o -c "${TPM_DIR}/rsa_sign.ctx" "$handle"
+    tpm2_flushcontext -t
+done
+
 echo "[INFO] Provisioning Certificate NV Indices (0x1500021 and 0x1500011)..."
 RESP_CERT_SIZE=$(stat -c %s "${RESP_CERT}")
 REQ_CERT_SIZE=$(stat -c %s "${REQ_CERT}")
@@ -129,9 +157,10 @@ tpm2_nvwrite -C o -i "${RESP_CERT}" 0x1500021
 tpm2_nvdefine -C o -s "${REQ_CERT_SIZE}" -a "ownerread|ownerwrite|authread|authwrite|ppread|ppwrite" 0x1500011
 tpm2_nvwrite -C o -i "${REQ_CERT}" 0x1500011
 
-echo "[INFO] Extending PCRs 0 and 1..."
+echo "[INFO] Extending PCRs 0, 1 and 14..."
 tpm2_pcrextend 0:sha256=1111111111111111111111111111111111111111111111111111111111111111
 tpm2_pcrextend 1:sha256=2222222222222222222222222222222222222222222222222222222222222222
+tpm2_pcrextend 14:sha256=3333333333333333333333333333333333333333333333333333333333333333
 
 echo "[INFO] Executing test binary: ${TEST_BIN}..."
 "${TEST_BIN}"
