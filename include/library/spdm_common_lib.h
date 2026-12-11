@@ -167,6 +167,9 @@ typedef enum {
      * the slot that FINISH is verified against. */
     LIBSPDM_DATA_SESSION_ENCAP_REQ_SLOT_ID,
 
+    /* Enable TPM Quote OpaqueData for signed PCR measurements (uint8_t, non-zero = on). */
+    LIBSPDM_DATA_LOCAL_TPM_QUOTE_SUPPORT,
+
     /* MAX */
     LIBSPDM_DATA_MAX
 } libspdm_data_type_t;
@@ -876,6 +879,15 @@ void libspdm_register_verify_spdm_cert_chain_func(
     const libspdm_verify_spdm_cert_chain_func verify_spdm_cert_chain);
 
 /**
+ * Return the function registered with libspdm_register_verify_spdm_cert_chain_func, or NULL if
+ * none is registered. An integrator can use it to swap in a verifier for one GET_CERTIFICATE and
+ * then restore the previous one.
+ *
+ * @param  spdm_context  A pointer to the SPDM context.
+ **/
+libspdm_verify_spdm_cert_chain_func libspdm_get_verify_spdm_cert_chain_func(void *spdm_context);
+
+/**
  * This function gets the session info via session ID.
  *
  * @param  spdm_context  A pointer to the SPDM context.
@@ -933,6 +945,48 @@ void libspdm_get_peer_cert_chain_data(void *spdm_context,
                                       const void **cert_chain_data,
                                       size_t *cert_chain_data_size);
 #endif /* LIBSPDM_RECORD_TRANSCRIPT_DATA_SUPPORT */
+
+/**
+ * This function returns the hash of the peer certificate chain that libspdm uses for a slot: the
+ * chain whose leaf key verifies responses signed with that slot. The hash is computed with the
+ * negotiated BaseHashAlgo over the chain including the spdm_cert_chain_t header, as returned by
+ * libspdm_get_certificate. It is available whether or not LIBSPDM_RECORD_TRANSCRIPT_DATA_SUPPORT
+ * is set.
+ *
+ * @param  spdm_context  A pointer to the SPDM context.
+ * @param  slot_id       The number of slot for the certificate chain.
+ * @param  hash          A buffer to hold the hash.
+ * @param  hash_size     On input, the size in bytes of hash. On output, the size of the hash.
+ *
+ * @retval true   The hash is returned.
+ * @retval false  slot_id is invalid, no certificate chain is recorded for the slot, or hash is too
+ *                small.
+ **/
+bool libspdm_get_peer_used_cert_chain_hash(void *spdm_context, uint8_t slot_id,
+                                           void *hash, size_t *hash_size);
+
+#if LIBSPDM_CERT_PARSE_SUPPORT
+/**
+ * This function checks that a peer certificate chain is issued by a root certificate provisioned
+ * with LIBSPDM_DATA_PEER_PUBLIC_ROOT_CERT. It is the authority check of the default
+ * GET_CERTIFICATE verification, so that a registered verifier can apply the same trust anchors.
+ *
+ * @param  spdm_context            A pointer to the SPDM context.
+ * @param  cert_chain_buffer       Certificate chain buffer including spdm_cert_chain_t header.
+ * @param  cert_chain_buffer_size  Size in bytes of the certificate chain buffer.
+ * @param  trust_anchor            A buffer to hold the trust anchor that validates the chain, if
+ *                                 not NULL.
+ * @param  trust_anchor_size       A buffer to hold the size of the trust anchor, if not NULL.
+ *
+ * @retval true   The chain is issued by a provisioned root certificate.
+ * @retval false  The chain is not, including when no root certificate is provisioned.
+ **/
+bool libspdm_verify_peer_cert_chain_authority(void *spdm_context,
+                                              const void *cert_chain_buffer,
+                                              size_t cert_chain_buffer_size,
+                                              const void **trust_anchor,
+                                              size_t *trust_anchor_size);
+#endif /* LIBSPDM_CERT_PARSE_SUPPORT */
 
 /**
  * This function returns local used certificate chain buffer including spdm_cert_chain_t header.
@@ -1168,6 +1222,38 @@ typedef void (*libspdm_meas_log_reset_callback_func)(
     void *spdm_context,
     const uint32_t *session_id);
 #endif /* LIBSPDM_ENABLE_CAPABILITY_MEAS_CAP */
+
+#if LIBSPDM_MEAS_COLLECTION_OPAQUE_SUPPORT
+/**
+ * Return the buffer in which libspdm_measurement_collection() may place the OpaqueData of the
+ * MEASUREMENTS response it is collecting for.
+ *
+ * Valid only while the Responder is inside libspdm_measurement_collection(). The data written
+ * there must be one complete OpaqueDataFmt1 general opaque data table and is committed with
+ * libspdm_set_measurement_collection_opaque_size(). When committed, it is the response
+ * OpaqueData and libspdm_measurement_opaque_data() is not called. libspdm rejects the response
+ * if the connection did not negotiate OpaqueDataFmt1 at SPDM 1.2 or later, or if the table is
+ * malformed.
+ *
+ * @param  spdm_context  A pointer to the SPDM context.
+ * @param  capacity      On output, the size of the buffer in bytes, or 0.
+ *
+ * @return The buffer, or NULL outside libspdm_measurement_collection().
+ **/
+void *libspdm_get_measurement_collection_opaque_buffer(void *spdm_context, size_t *capacity);
+
+/**
+ * Commit the size of the OpaqueData written to libspdm_get_measurement_collection_opaque_buffer().
+ *
+ * @param  spdm_context  A pointer to the SPDM context.
+ * @param  size          Size in bytes. 0 withdraws the OpaqueData.
+ *
+ * @retval LIBSPDM_STATUS_SUCCESS            The size was committed.
+ * @retval LIBSPDM_STATUS_INVALID_STATE_LOCAL Not inside libspdm_measurement_collection().
+ * @retval LIBSPDM_STATUS_BUFFER_TOO_SMALL   size exceeds the buffer capacity.
+ **/
+libspdm_return_t libspdm_set_measurement_collection_opaque_size(void *spdm_context, size_t size);
+#endif /* LIBSPDM_MEAS_COLLECTION_OPAQUE_SUPPORT */
 
 #ifdef __cplusplus
 }

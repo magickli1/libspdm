@@ -78,3 +78,16 @@ jobs:
       - name: Run TPM Standalone Offline Validation Tests
         run: |
           ./build_${{ matrix.target }}/bin/test_spdm_tpm
+
+      # The core Responder path for collection OpaqueData (used by TPM Quotes), with the sample
+      # device library, so that it does not depend on a TPM.
+      - name: Run Responder Tests with Collection OpaqueData
+        run: |
+          cmake -B build_meas_opaque_${{ matrix.target }} \
+            -DARCH=x64 \
+            -DTOOLCHAIN=GCC \
+            -DTARGET=${{ matrix.target }} \
+            -DCRYPTO=openssl \
+            -DLIBSPDM_MEAS_COLLECTION_OPAQUE_SUPPORT=ON
+          make -C build_meas_opaque_${{ matrix.target }} -j$(nproc) copy_sample_key test_spdm_responder
+          cd build_meas_opaque_${{ matrix.target }}/bin && ./test_spdm_responder

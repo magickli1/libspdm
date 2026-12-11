@@ -2668,6 +2668,145 @@ static void rsp_measurements_case37(void **state)
     libspdm_register_meas_log_reset_callback(spdm_context, NULL);
 }
 
+#if LIBSPDM_MEAS_COLLECTION_OPAQUE_SUPPORT
+extern const void *g_libspdm_meas_collection_opaque_data;
+extern size_t g_libspdm_meas_collection_opaque_data_size;
+
+/* OpaqueDataFmt1 table: one DMTF element with a 4-byte body. */
+static const uint8_t m_libspdm_meas_collection_opaque[] = {
+    1, 0, 0, 0, SPDM_REGISTRY_ID_DMTF, 0, 4, 0, 0xDE, 0xAD, 0xBE, 0xEF
+};
+
+/* Signed GET_MEASUREMENTS at SPDM 1.2 while the device collection returns opaque_data. */
+static void libspdm_test_meas_collection_opaque(void **state, uint8_t case_id,
+                                                uint8_t opaque_format, const void *opaque_data,
+                                                size_t opaque_data_size, size_t *response_size,
+                                                uint8_t *response)
+{
+    libspdm_return_t status;
+    libspdm_test_context_t *spdm_test_context;
+    libspdm_context_t *spdm_context;
+    void *data;
+    size_t data_size;
+
+    spdm_test_context = *state;
+    spdm_context = spdm_test_context->spdm_context;
+    spdm_test_context->case_id = case_id;
+    spdm_context->connection_info.connection_state = LIBSPDM_CONNECTION_STATE_AUTHENTICATED;
+    spdm_context->local_context.capability.flags |=
+        SPDM_GET_CAPABILITIES_RESPONSE_FLAGS_MEAS_CAP_SIG;
+    spdm_context->connection_info.algorithm.base_hash_algo = m_libspdm_use_hash_algo;
+    spdm_context->connection_info.algorithm.base_asym_algo = m_libspdm_use_asym_algo;
+    spdm_context->connection_info.algorithm.measurement_hash_algo =
+        m_libspdm_use_measurement_hash_algo;
+    spdm_context->connection_info.algorithm.measurement_spec = m_libspdm_use_measurement_spec;
+    spdm_context->connection_info.version = SPDM_MESSAGE_VERSION_12 <<
+                                            SPDM_VERSION_NUMBER_SHIFT_BIT;
+    spdm_context->connection_info.algorithm.other_params_support = opaque_format;
+    libspdm_reset_message_m(spdm_context, NULL);
+
+    /* The trailing-opaque callback would add 0x20 bytes if libspdm called it. */
+    libspdm_secret_lib_meas_opaque_data_size = 0x20;
+
+    assert_true(libspdm_read_responder_public_certificate_chain(m_libspdm_use_hash_algo,
+                                                                m_libspdm_use_asym_algo, &data,
+                                                                &data_size, NULL, NULL));
+    for (int i = 0; i < SPDM_MAX_SLOT_COUNT; i++) {
+        spdm_context->local_context.local_cert_chain_provision_size[i] = data_size;
+        spdm_context->local_context.local_cert_chain_provision[i] = data;
+    }
+
+    g_libspdm_meas_collection_opaque_data = opaque_data;
+    g_libspdm_meas_collection_opaque_data_size = opaque_data_size;
+    libspdm_get_random_number(SPDM_NONCE_SIZE, m_libspdm_get_measurements_request15.nonce);
+    status = libspdm_get_response_measurements(
+        spdm_context, m_libspdm_get_measurements_request15_size,
+        &m_libspdm_get_measurements_request15, response_size, response);
+    g_libspdm_meas_collection_opaque_data = NULL;
+    g_libspdm_meas_collection_opaque_data_size = 0;
+    assert_int_equal(status, LIBSPDM_STATUS_SUCCESS);
+
+    for (int i = 0; i < SPDM_MAX_SLOT_COUNT; i++) {
+        spdm_context->local_context.local_cert_chain_provision_size[i] = 0;
+        spdm_context->local_context.local_cert_chain_provision[i] = NULL;
+    }
+    libspdm_secret_lib_meas_opaque_data_size = 0;
+    free(data);
+}
+
+/* Collection OpaqueData is the response OpaqueData; the trailing-opaque callback is skipped. */
+static void rsp_measurements_case38(void **state)
+{
+    uint8_t response[LIBSPDM_MAX_SPDM_MSG_SIZE];
+    size_t response_size;
+    spdm_measurements_response_t *spdm_response;
+    const uint8_t *ptr;
+
+    response_size = sizeof(response);
+    libspdm_test_meas_collection_opaque(state, 0x26, SPDM_ALGORITHMS_OPAQUE_DATA_FORMAT_1,
+                                        m_libspdm_meas_collection_opaque,
+                                        sizeof(m_libspdm_meas_collection_opaque),
+                                        &response_size, response);
+    spdm_response = (void *)response;
+    assert_int_equal(spdm_response->header.request_response_code, SPDM_MEASUREMENTS);
+    ptr = response + sizeof(spdm_measurements_response_t) +
+          libspdm_read_uint24(spdm_response->measurement_record_length) + SPDM_NONCE_SIZE;
+    assert_int_equal(libspdm_read_uint16(ptr), sizeof(m_libspdm_meas_collection_opaque));
+    assert_memory_equal(ptr + sizeof(uint16_t), m_libspdm_meas_collection_opaque,
+                        sizeof(m_libspdm_meas_collection_opaque));
+    assert_int_equal(response_size,
+                     (size_t)(ptr + sizeof(uint16_t) + sizeof(m_libspdm_meas_collection_opaque) -
+                              response) +
+                     libspdm_get_asym_signature_size(m_libspdm_use_asym_algo));
+}
+
+/* Malformed collection OpaqueData (non-zero element padding) is an internal error. */
+static void rsp_measurements_case39(void **state)
+{
+    static const uint8_t bad_padding[] = {
+        1, 0, 0, 0, SPDM_REGISTRY_ID_DMTF, 0, 3, 0, 0xDE, 0xAD, 0xBE, 0x01
+    };
+    uint8_t response[LIBSPDM_MAX_SPDM_MSG_SIZE];
+    size_t response_size;
+    spdm_error_response_t *spdm_response;
+
+    response_size = sizeof(response);
+    libspdm_test_meas_collection_opaque(state, 0x27, SPDM_ALGORITHMS_OPAQUE_DATA_FORMAT_1,
+                                        bad_padding, sizeof(bad_padding), &response_size,
+                                        response);
+    spdm_response = (void *)response;
+    assert_int_equal(response_size, sizeof(spdm_error_response_t));
+    assert_int_equal(spdm_response->header.request_response_code, SPDM_ERROR);
+    assert_int_equal(spdm_response->header.param1, SPDM_ERROR_CODE_UNSPECIFIED);
+}
+
+/* Collection OpaqueData on a connection without OpaqueDataFmt1 is an internal error. */
+static void rsp_measurements_case40(void **state)
+{
+    uint8_t response[LIBSPDM_MAX_SPDM_MSG_SIZE];
+    size_t response_size;
+    spdm_error_response_t *spdm_response;
+
+    response_size = sizeof(response);
+    libspdm_test_meas_collection_opaque(state, 0x28, SPDM_ALGORITHMS_OPAQUE_DATA_FORMAT_NONE,
+                                        m_libspdm_meas_collection_opaque,
+                                        sizeof(m_libspdm_meas_collection_opaque),
+                                        &response_size, response);
+    spdm_response = (void *)response;
+    assert_int_equal(response_size, sizeof(spdm_error_response_t));
+    assert_int_equal(spdm_response->header.request_response_code, SPDM_ERROR);
+    assert_int_equal(spdm_response->header.param1, SPDM_ERROR_CODE_UNSPECIFIED);
+
+    response_size = sizeof(response);
+    libspdm_test_meas_collection_opaque(state, 0x28, SPDM_ALGORITHMS_OPAQUE_DATA_FORMAT_0,
+                                        m_libspdm_meas_collection_opaque,
+                                        sizeof(m_libspdm_meas_collection_opaque),
+                                        &response_size, response);
+    assert_int_equal(response_size, sizeof(spdm_error_response_t));
+    assert_int_equal(spdm_response->header.param1, SPDM_ERROR_CODE_UNSPECIFIED);
+}
+#endif /* LIBSPDM_MEAS_COLLECTION_OPAQUE_SUPPORT */
+
 int libspdm_rsp_measurements_test(void)
 {
     m_libspdm_get_measurements_request11.slot_id_param = SPDM_MAX_SLOT_COUNT - 1;
@@ -2748,6 +2887,14 @@ int libspdm_rsp_measurements_test(void)
         cmocka_unit_test(rsp_measurements_case36),
         /* A registered measurement log reset callback is called when L1/L2 is reset. */
         cmocka_unit_test(rsp_measurements_case37),
+#if LIBSPDM_MEAS_COLLECTION_OPAQUE_SUPPORT
+        /* Collection OpaqueData replaces the trailing-opaque callback. */
+        cmocka_unit_test(rsp_measurements_case38),
+        /* Malformed collection OpaqueData is rejected. */
+        cmocka_unit_test(rsp_measurements_case39),
+        /* Collection OpaqueData needs OpaqueDataFmt1. */
+        cmocka_unit_test(rsp_measurements_case40),
+#endif
     };
 
     libspdm_test_context_t test_context = {

@@ -116,6 +116,7 @@ typedef struct {
     const void *local_cert_chain_provision[SPDM_MAX_SLOT_COUNT];
     size_t local_cert_chain_provision_size[SPDM_MAX_SLOT_COUNT];
     uint8_t local_supported_slot_mask;
+    uint8_t local_tpm_quote_support;
     uint8_t cert_slot_reset_mask;
     spdm_key_pair_id_t local_key_pair_id[SPDM_MAX_SLOT_COUNT];
     spdm_certificate_info_t local_cert_info[SPDM_MAX_SLOT_COUNT];
@@ -590,6 +591,14 @@ typedef struct {
 
 #define LIBSPDM_CONTEXT_STRUCT_VERSION 0x3
 
+#if LIBSPDM_MEAS_COLLECTION_OPAQUE_SUPPORT
+typedef struct {
+    void *buffer;
+    size_t capacity;
+    size_t size;
+} libspdm_measurement_opaque_output_t;
+#endif
+
 typedef struct {
     uint32_t version;
 
@@ -624,6 +633,12 @@ typedef struct {
     size_t sender_buffer_size;
     void *receiver_buffer;
     size_t receiver_buffer_size;
+
+#if LIBSPDM_MEAS_COLLECTION_OPAQUE_SUPPORT
+    /* Request-owned output, valid only during libspdm_measurement_collection(). Integrations use
+     * libspdm_get/set_measurement_collection_opaque_*() rather than this field. */
+    libspdm_measurement_opaque_output_t *measurement_opaque_output;
+#endif
 
     /* Cache session_id in this spdm_message, only valid for secured message. */
     uint32_t last_spdm_request_session_id;

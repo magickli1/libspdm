@@ -95,6 +95,14 @@ libspdm_return_t libspdm_get_response_measurements(libspdm_context_t *spdm_conte
     size_t measurements_size;
     uint8_t *opaque_data;
     size_t opaque_data_size;
+#if LIBSPDM_MEAS_COLLECTION_OPAQUE_SUPPORT
+    uint8_t collected_opaque_data[SPDM_MAX_OPAQUE_DATA_SIZE];
+    libspdm_measurement_opaque_output_t opaque_output = {
+        .buffer = collected_opaque_data,
+        .capacity = sizeof(collected_opaque_data),
+        .size = 0,
+    };
+#endif
     size_t meas_opaque_buffer_size;
     bool ret;
     libspdm_session_info_t *session_info;
@@ -278,6 +286,9 @@ libspdm_return_t libspdm_get_response_measurements(libspdm_context_t *spdm_conte
     measurements = (uint8_t*)response + sizeof(spdm_measurements_response_t);
     measurements_size = meas_opaque_buffer_size;
 
+#if LIBSPDM_MEAS_COLLECTION_OPAQUE_SUPPORT
+    spdm_context->measurement_opaque_output = &opaque_output;
+#endif
     status = libspdm_measurement_collection(
         spdm_context,
         session_id,
@@ -299,6 +310,9 @@ libspdm_return_t libspdm_get_response_measurements(libspdm_context_t *spdm_conte
         &measurements_count,
         measurements,
         &measurements_size);
+#if LIBSPDM_MEAS_COLLECTION_OPAQUE_SUPPORT
+    spdm_context->measurement_opaque_output = NULL;
+#endif
 
     if (LIBSPDM_STATUS_IS_ERROR(status)) {
         if (status == LIBSPDM_STATUS_MEAS_INVALID_INDEX) {
@@ -327,6 +341,26 @@ libspdm_return_t libspdm_get_response_measurements(libspdm_context_t *spdm_conte
         (uint8_t*)response + sizeof(spdm_measurements_response_t) + measurements_size +
         SPDM_NONCE_SIZE + sizeof(uint16_t);
 
+#if LIBSPDM_MEAS_COLLECTION_OPAQUE_SUPPORT
+    if (opaque_output.size != 0) {
+        /* Collection OpaqueData (e.g. a TPM Quote) replaces libspdm_measurement_opaque_data().
+         * It must be one complete OpaqueDataFmt1 table. */
+        if ((opaque_output.size > opaque_output.capacity) ||
+            (opaque_output.size > meas_opaque_buffer_size - measurements_size) ||
+            (libspdm_get_connection_version(spdm_context) < SPDM_MESSAGE_VERSION_12) ||
+            ((spdm_context->connection_info.algorithm.other_params_support &
+              SPDM_ALGORITHMS_OPAQUE_DATA_FORMAT_MASK) != SPDM_ALGORITHMS_OPAQUE_DATA_FORMAT_1) ||
+            !libspdm_process_general_opaque_data_check(spdm_context, opaque_output.size,
+                                                       opaque_output.buffer)) {
+            libspdm_reset_message_m(spdm_context, session_info);
+            return libspdm_generate_error_response(
+                spdm_context, SPDM_ERROR_CODE_UNSPECIFIED, 0, response_size, response);
+        }
+        opaque_data_size = opaque_output.size;
+        libspdm_copy_mem(opaque_data, meas_opaque_buffer_size - measurements_size,
+                         opaque_output.buffer, opaque_data_size);
+    } else
+#endif /* LIBSPDM_MEAS_COLLECTION_OPAQUE_SUPPORT */
     if ((libspdm_get_connection_version(spdm_context) >= SPDM_MESSAGE_VERSION_12) &&
         ((spdm_context->connection_info.algorithm.other_params_support &
           SPDM_ALGORITHMS_OPAQUE_DATA_FORMAT_MASK) == SPDM_ALGORITHMS_OPAQUE_DATA_FORMAT_NONE)) {
