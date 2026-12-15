@@ -167,6 +167,9 @@ typedef enum {
      * the slot that FINISH is verified against. */
     LIBSPDM_DATA_SESSION_ENCAP_REQ_SLOT_ID,
 
+    /* Enable TPM Quote OpaqueData for signed PCR measurements (uint8_t, non-zero = on). */
+    LIBSPDM_DATA_LOCAL_TPM_QUOTE_SUPPORT,
+
     /* MAX */
     LIBSPDM_DATA_MAX
 } libspdm_data_type_t;

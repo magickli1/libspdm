@@ -20,6 +20,120 @@
 #include "library/spdm_crypt_ext_lib.h"
 #include "keys.h"
 
+/* TCG "TPM 2.0 Keys for Device Identity and Attestation" sec. 7.3.2: IAK chains in NV
+ * 0x01C90100-0x01C901FF, IDevID chains in 0x01C90200-0x01C902FF. */
+#define LIBSPDM_TPM_TCG_DEVID_NV_FIRST 0x01C90100
+#define LIBSPDM_TPM_TCG_DEVID_NV_LAST 0x01C902FF
+#define LIBSPDM_TPM_TCG_DEVID_MAX_CERTS 16
+
+static bool is_tcg_devid_chain_index(uint32_t index)
+{
+    return (index >= LIBSPDM_TPM_TCG_DEVID_NV_FIRST) &&
+           (index <= LIBSPDM_TPM_TCG_DEVID_NV_LAST);
+}
+
+/* An NV index defined larger than its DER data may be filled with 0x00 or 0xFF after it. True if
+ * data[used..size) is such filler; data[0..used) must be non-empty. */
+static bool is_nv_padding(const uint8_t *data, size_t used, size_t size)
+{
+    size_t pos;
+
+    if ((used == 0) || (used >= size) || ((data[used] != 0x00) && (data[used] != 0xFF))) {
+        return false;
+    }
+    for (pos = used + 1; pos < size; pos++) {
+        if (data[pos] != data[used]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* Read a DER certificate chain ordered Root CA first, leaf last.
+ *
+ * A TCG DevID index holds the DevID chain without the Root CA certificate, leaf at index 0
+ * followed by its issuing intermediates (sec. 7.3.2). The Root CA certificate is read from
+ * LIBSPDM_TPM_HANDLE_ROOT_CERT and the chain is reordered to the SPDM order. Only the first
+ * NV index of a range is read (no overflow into the next index). Any other index holds the
+ * chain in SPDM order already. The returned buffer is freed with free(). */
+static bool read_cert_chain_der(uint32_t index, void **data, size_t *size)
+{
+    void *devid_chain;
+    size_t devid_chain_size;
+    void *root_cert;
+    size_t root_cert_size;
+    const uint8_t *cert[LIBSPDM_TPM_TCG_DEVID_MAX_CERTS];
+    size_t cert_size[LIBSPDM_TPM_TCG_DEVID_MAX_CERTS];
+    size_t cert_count;
+    uint8_t *chain;
+    size_t offset;
+
+    if (!is_tcg_devid_chain_index(index)) {
+        return libspdm_tpm_read_nv(index, data, size);
+    }
+
+    if (!libspdm_tpm_read_nv(index, &devid_chain, &devid_chain_size)) {
+        return false;
+    }
+    if (!libspdm_tpm_read_nv(LIBSPDM_TPM_HANDLE_ROOT_CERT, &root_cert, &root_cert_size)) {
+        free(devid_chain);
+        return false;
+    }
+    {
+        const uint8_t *root;
+        size_t root_size;
+
+        if (libspdm_x509_get_cert_from_cert_chain(root_cert, root_cert_size, 0, &root,
+                                                  &root_size) &&
+            is_nv_padding(root_cert, root_size, root_cert_size)) {
+            root_cert_size = root_size;
+        }
+    }
+
+    offset = 0;
+    for (cert_count = 0; cert_count < LIBSPDM_TPM_TCG_DEVID_MAX_CERTS; cert_count++) {
+        if (!libspdm_x509_get_cert_from_cert_chain(devid_chain, devid_chain_size,
+                                                   (int32_t)cert_count, &cert[cert_count],
+                                                   &cert_size[cert_count])) {
+            break;
+        }
+        offset += cert_size[cert_count];
+    }
+    if (is_nv_padding(devid_chain, offset, devid_chain_size)) {
+        devid_chain_size = offset;
+    }
+    if (offset != devid_chain_size) {
+        LIBSPDM_DEBUG((LIBSPDM_DEBUG_ERROR,
+                       "TPM DevID certificate chain is invalid or exceeds the certificate limit\n"));
+        free(root_cert);
+        free(devid_chain);
+        return false;
+    }
+
+    chain = malloc(root_cert_size + devid_chain_size);
+    if ((cert_count == 0) || (chain == NULL)) {
+        free(chain);
+        free(root_cert);
+        free(devid_chain);
+        return false;
+    }
+
+    libspdm_copy_mem(chain, root_cert_size + devid_chain_size, root_cert, root_cert_size);
+    offset = root_cert_size;
+    while (cert_count > 0) {
+        cert_count--;
+        libspdm_copy_mem(chain + offset, root_cert_size + devid_chain_size - offset,
+                         cert[cert_count], cert_size[cert_count]);
+        offset += cert_size[cert_count];
+    }
+
+    free(root_cert);
+    free(devid_chain);
+    *data = chain;
+    *size = offset;
+    return true;
+}
+
 static bool get_root_certificate_from_chain(uint32_t chain_index, uint32_t base_hash_algo,
                                             uint32_t base_asym_algo, void **data,
                                             size_t *size, void **hash, size_t *hash_size)
@@ -53,7 +167,7 @@ static bool get_root_certificate_from_chain(uint32_t chain_index, uint32_t base_
         return false;
     }
 
-    result = libspdm_tpm_read_nv(chain_index, &cert_chain_data, &cert_chain_size);
+    result = read_cert_chain_der(chain_index, &cert_chain_data, &cert_chain_size);
     if (!result)
         return false;
 
@@ -117,7 +231,7 @@ static bool get_leaf_certificate_from_chain(uint32_t chain_index, uint32_t base_
     if (!libspdm_tpm_device_init())
         return false;
 
-    result = libspdm_tpm_read_nv(chain_index, &cert_chain_data, &cert_chain_size);
+    result = read_cert_chain_der(chain_index, &cert_chain_data, &cert_chain_size);
     if (!result)
         return false;
 
@@ -143,65 +257,73 @@ static bool get_leaf_certificate_from_chain(uint32_t chain_index, uint32_t base_
     return true;
 }
 
-static bool get_certificate_chain(uint32_t index, uint32_t base_hash_algo, uint32_t base_asym_algo, void **data,
-                                  size_t *size, void **hash, size_t *hash_size,
-                                  bool is_requester_cert, bool is_device_cert_model)
+static bool init_certificate_chain_outputs(void **data, size_t *size, void **hash,
+                                           size_t *hash_size)
 {
-    bool result;
-    void *cert;
-    size_t cert_size;
-    const uint8_t *root_cert;
-    size_t root_cert_len;
-    spdm_cert_chain_t *cert_chain;
-    size_t cert_chain_size;
-    size_t digest_size;
-
-    if (data == NULL || size == NULL) {
-        return false;
+    if (data != NULL) {
+        *data = NULL;
     }
-    *data = NULL;
-    *size = 0;
+    if (size != NULL) {
+        *size = 0;
+    }
     if (hash != NULL) {
         *hash = NULL;
     }
     if (hash_size != NULL) {
         *hash_size = 0;
     }
+    return (data != NULL) && (size != NULL);
+}
 
-    if (!libspdm_tpm_read_nv(index, &cert, &cert_size)){
-        LIBSPDM_DEBUG((LIBSPDM_DEBUG_ERROR, "failed to read nv index %d\n", index));
+static bool get_certificate_chain_from_der(void *cert, size_t cert_size,
+                                           uint32_t base_hash_algo, uint32_t base_asym_algo,
+                                           void **data, size_t *size, void **hash,
+                                           size_t *hash_size, bool is_requester_cert,
+                                           bool is_device_cert_model)
+{
+    bool result;
+    const uint8_t *root_cert;
+    size_t root_cert_len;
+    spdm_cert_chain_t *cert_chain;
+    size_t cert_chain_size;
+    size_t digest_size;
+
+    if ((cert == NULL) || (cert_size == 0)) {
         return false;
     }
-
     digest_size = libspdm_get_hash_size(base_hash_algo);
     if (digest_size == 0) {
-        free(cert);
         return false;
     }
 
     cert_chain_size = sizeof(spdm_cert_chain_t) + digest_size + cert_size;
     cert_chain = (void *)malloc(cert_chain_size);
-    if (cert_chain == NULL){
-        result = false;
-        goto cleanup_cert;
+    if (cert_chain == NULL) {
+        return false;
     }
     cert_chain->length = (uint32_t)cert_chain_size;
     result = libspdm_verify_cert_chain_data(SPDM_MESSAGE_VERSION_12,
                                             cert, cert_size,
                                             base_asym_algo, 0, base_hash_algo,
                                             is_requester_cert, is_device_cert_model);
-    if (!result)
-        goto cleanup_cert_chain;
+    if (!result) {
+        free(cert_chain);
+        return false;
+    }
 
     result = libspdm_x509_get_cert_from_cert_chain(cert, cert_size, 0, &root_cert,
                                                    &root_cert_len);
-    if (!result)
-        goto cleanup_cert_chain;
+    if (!result) {
+        free(cert_chain);
+        return false;
+    }
 
     result = libspdm_hash_all(base_hash_algo, root_cert, root_cert_len,
                               (uint8_t *)(cert_chain + 1));
-    if (!result)
-        goto cleanup_cert_chain;
+    if (!result) {
+        free(cert_chain);
+        return false;
+    }
 
     libspdm_copy_mem((uint8_t *)cert_chain + sizeof(spdm_cert_chain_t) + digest_size,
                      cert_chain_size - (sizeof(spdm_cert_chain_t) + digest_size),
@@ -209,22 +331,31 @@ static bool get_certificate_chain(uint32_t index, uint32_t base_hash_algo, uint3
 
     *data = cert_chain;
     *size = cert_chain_size;
-
-    if (hash != NULL)
+    if (hash != NULL) {
         *hash = (cert_chain + 1);
-
-    if (hash_size != NULL)
+    }
+    if (hash_size != NULL) {
         *hash_size = digest_size;
+    }
+    return true;
+}
 
-    if (result)
-        goto cleanup_cert;
+static bool get_certificate_chain(uint32_t index, uint32_t base_hash_algo, uint32_t base_asym_algo, void **data,
+                                  size_t *size, void **hash, size_t *hash_size,
+                                  bool is_requester_cert, bool is_device_cert_model)
+{
+    bool result;
+    void *cert;
+    size_t cert_size;
 
-cleanup_cert_chain:
-    free(cert_chain);
-
-cleanup_cert:
+    if (!read_cert_chain_der(index, &cert, &cert_size)) {
+        LIBSPDM_DEBUG((LIBSPDM_DEBUG_ERROR, "failed to read nv index %d\n", index));
+        return false;
+    }
+    result = get_certificate_chain_from_der(cert, cert_size, base_hash_algo, base_asym_algo,
+                                            data, size, hash, hash_size, is_requester_cert,
+                                            is_device_cert_model);
     free(cert);
-
     return result;
 }
 
@@ -242,18 +373,25 @@ bool libspdm_read_requester_public_certificate_chain(
     uint32_t base_hash_algo, uint16_t req_base_asym_alg, void **data,
     size_t *size, void **hash, size_t *hash_size)
 {
-    return get_certificate_chain(LIBSPDM_TPM_HANDLE_REQUESTER_CERTCHAIN_SLOT_0, base_hash_algo, req_base_asym_alg, data,
-                                 size, hash,
-                                 hash_size, true, true);
+    return libspdm_read_requester_public_certificate_chain_per_slot(
+        0, base_hash_algo, req_base_asym_alg, data, size, hash, hash_size);
 }
 
-/* The TPM only holds one requester cert chain, so every slot returns it. */
 bool libspdm_read_requester_public_certificate_chain_per_slot(
     uint8_t slot_id, uint32_t base_hash_algo, uint16_t req_base_asym_alg, void **data,
     size_t *size, void **hash, size_t *hash_size)
 {
-    return libspdm_read_requester_public_certificate_chain(
-        base_hash_algo, req_base_asym_alg, data, size, hash, hash_size);
+    static const uint32_t indices[SPDM_MAX_SLOT_COUNT] = LIBSPDM_TPM_REQUESTER_CERTCHAINS_BY_SLOT;
+
+    if (!init_certificate_chain_outputs(data, size, hash, hash_size)) {
+        return false;
+    }
+    if ((slot_id >= SPDM_MAX_SLOT_COUNT) ||
+        ((LIBSPDM_TPM_REQUESTER_SUPPORTED_SLOT_MASK & (1u << slot_id)) == 0)) {
+        return false;
+    }
+    return get_certificate_chain(indices[slot_id], base_hash_algo, req_base_asym_alg,
+                                 data, size, hash, hash_size, true, true);
 }
 
 bool libspdm_read_responder_certificate(uint32_t base_asym_algo,
@@ -281,9 +419,8 @@ bool libspdm_read_responder_public_certificate_chain(
     uint32_t base_hash_algo, uint32_t base_asym_algo, void **data,
     size_t *size, void **hash, size_t *hash_size)
 {
-    return get_certificate_chain(LIBSPDM_TPM_HANDLE_RESPONDER_CERTCHAIN_SLOT_0, base_hash_algo, base_asym_algo, data,
-                                 size, hash, hash_size,
-                                 false, true);
+    return libspdm_read_responder_public_certificate_chain_per_slot(
+        0, base_hash_algo, base_asym_algo, data, size, hash, hash_size);
 }
 
 bool libspdm_read_responder_root_public_certificate_slot(uint8_t slot_id,
@@ -352,11 +489,107 @@ bool libspdm_read_responder_root_public_certificate_slot(uint8_t slot_id,
                                            data, size, hash, hash_size);
 }
 
+/* Certificate chain of the restricted TPM IAK. It is served on LIBSPDM_TPM_IAK_SLOT_ID for
+ * GET_CERTIFICATE (and DIGESTS only in multi-key connections). The IAK is a Quote-only key
+ * pair, so libspdm_tpm_get_signing_key_handle() returns no handle for it and sign.c never
+ * signs with it. The leaf must match the TPM IAK public key and have the key type of the negotiated
+ * BaseAsymAlgo, because a Requester takes the leaf key of every slot with that algorithm. */
+static bool read_responder_iak_certificate_chain(
+    uint32_t base_hash_algo, uint32_t base_asym_algo,
+    void **data, size_t *size, void **hash, size_t *hash_size)
+{
+    void *cert;
+    size_t cert_size;
+    const uint8_t *leaf;
+    size_t leaf_size;
+    void *cert_key;
+    void *tpm_key;
+    uint32_t iak_asym_algo;
+    bool result;
+
+    cert_key = NULL;
+    tpm_key = NULL;
+    iak_asym_algo = 0;
+    if (!read_cert_chain_der(LIBSPDM_TPM_HANDLE_IAK_CERTCHAIN, &cert, &cert_size)) {
+        return false;
+    }
+    result = libspdm_x509_get_cert_from_cert_chain(cert, cert_size, -1, &leaf, &leaf_size) &&
+             libspdm_tpm_get_public_key_from_cert(leaf, leaf_size, &iak_asym_algo, &cert_key);
+    if (!result) {
+        free(cert);
+        return false;
+    }
+    if ((libspdm_tpm_key_pair_algorithm(iak_asym_algo) == 0) ||
+        (libspdm_tpm_key_pair_algorithm(iak_asym_algo) !=
+         libspdm_tpm_key_pair_algorithm(base_asym_algo))) {
+        libspdm_asym_free(iak_asym_algo, cert_key);
+        free(cert);
+        LIBSPDM_DEBUG((LIBSPDM_DEBUG_ERROR,
+                       "IAK certificate key type does not match the negotiated BaseAsymAlgo\n"));
+        return false;
+    }
+    result = libspdm_tpm_get_pub_key_handle(LIBSPDM_TPM_HANDLE_IAK, &tpm_key) &&
+             libspdm_tpm_public_keys_equal(cert_key, tpm_key);
+    libspdm_asym_free(iak_asym_algo, cert_key);
+    libspdm_tpm_free_key_context(tpm_key);
+    if (!result) {
+        free(cert);
+        LIBSPDM_DEBUG((LIBSPDM_DEBUG_ERROR,
+                       "IAK certificate does not match the TPM IAK public key\n"));
+        return false;
+    }
+    result = get_certificate_chain_from_der(cert, cert_size, base_hash_algo, iak_asym_algo,
+                                            data, size, hash, hash_size, false, true);
+    free(cert);
+    return result;
+}
+
+uint8_t libspdm_tpm_get_certified_responder_key_pair_id(uint8_t slot_id, uint32_t base_hash_algo,
+                                                        uint32_t base_asym_algo,
+                                                        const void *chain, size_t chain_size)
+{
+    size_t header_size;
+    uint8_t id;
+    const uint8_t *leaf;
+    size_t leaf_size;
+    void *cert_key;
+    void *tpm_key;
+    bool matches;
+
+    header_size = sizeof(spdm_cert_chain_t) + libspdm_get_hash_size(base_hash_algo);
+    tpm_key = NULL;
+    if ((chain == NULL) || (chain_size <= header_size)) {
+        return 0;
+    }
+    id = libspdm_tpm_get_responder_auth_key_pair_id(slot_id, base_hash_algo, base_asym_algo);
+    if ((id == 0) ||
+        !libspdm_x509_get_cert_from_cert_chain((const uint8_t *)chain + header_size,
+                                               chain_size - header_size, -1, &leaf, &leaf_size) ||
+        !libspdm_asym_get_public_key_from_x509(base_asym_algo, leaf, leaf_size, &cert_key)) {
+        return 0;
+    }
+    matches = libspdm_tpm_get_pub_key_handle(libspdm_tpm_get_signing_key_handle(false, id),
+                                             &tpm_key) &&
+              libspdm_tpm_public_keys_equal(cert_key, tpm_key);
+    libspdm_tpm_free_key_context(tpm_key);
+    libspdm_asym_free(base_asym_algo, cert_key);
+    return matches ? id : 0;
+}
+
 bool libspdm_read_responder_public_certificate_chain_per_slot(
     uint8_t slot_id, uint32_t base_hash_algo, uint32_t base_asym_algo,
     void **data, size_t *size, void **hash, size_t *hash_size)
 {
     uint32_t chain_index;
+
+    if (!init_certificate_chain_outputs(data, size, hash, hash_size)) {
+        return false;
+    }
+    /* LIBSPDM_TPM_IAK_SLOT_NONE is out of range: such a slot_id is rejected below. */
+    if ((LIBSPDM_TPM_IAK_SLOT_ID < SPDM_MAX_SLOT_COUNT) && (slot_id == LIBSPDM_TPM_IAK_SLOT_ID)) {
+        return read_responder_iak_certificate_chain(base_hash_algo, base_asym_algo,
+                                                    data, size, hash, hash_size);
+    }
 
     if ((slot_id >= SPDM_MAX_SLOT_COUNT) ||
         ((LIBSPDM_TPM_RESPONDER_SUPPORTED_SLOT_MASK & (1u << slot_id)) == 0)) {

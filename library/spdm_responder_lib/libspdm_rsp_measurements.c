@@ -299,14 +299,15 @@ libspdm_return_t libspdm_get_response_measurements(libspdm_context_t *spdm_conte
         request_context = NULL;
     }
 
-    /* response_size should be large enough to hold a MEASUREMENTS response without
-     * measurements or opaque data. */
-    LIBSPDM_ASSERT(*response_size >= (sizeof(spdm_measurements_response_t) +
-                                      SPDM_NONCE_SIZE + sizeof(uint16_t) + signature_size));
-
-    meas_opaque_buffer_size = *response_size - (sizeof(spdm_measurements_response_t) +
-                                                SPDM_NONCE_SIZE + sizeof(uint16_t) +
-                                                signature_size);
+    /* Reserve all fixed fields before sharing the remaining space between the
+     * measurement record and OpaqueData. */
+    spdm_response_size = sizeof(spdm_measurements_response_t) + SPDM_NONCE_SIZE +
+                         sizeof(uint16_t) + request_context_size + signature_size;
+    if (*response_size < spdm_response_size) {
+        libspdm_reset_message_m(spdm_context, session_info);
+        return LIBSPDM_STATUS_BUFFER_TOO_SMALL;
+    }
+    meas_opaque_buffer_size = *response_size - spdm_response_size;
 
     libspdm_zero_mem(response, *response_size);
 
@@ -360,10 +361,12 @@ libspdm_return_t libspdm_get_response_measurements(libspdm_context_t *spdm_conte
     LIBSPDM_ASSERT(measurements_count != 0);
     LIBSPDM_ASSERT((measurements_index == 0) || (measurements_size > 0));
     LIBSPDM_ASSERT(measurements_size <= SPDM_MAX_MEASUREMENT_RECORD_LENGTH);
-    LIBSPDM_ASSERT(measurements_size <= meas_opaque_buffer_size);
-
     if (measurements_index == 0) {
         measurements_size = 0;
+    } else if (measurements_size > meas_opaque_buffer_size) {
+        libspdm_reset_message_m(spdm_context, session_info);
+        return libspdm_generate_error_response(
+            spdm_context, SPDM_ERROR_CODE_UNSPECIFIED, 0, response_size, response);
     }
 
     opaque_data =
@@ -412,7 +415,7 @@ libspdm_return_t libspdm_get_response_measurements(libspdm_context_t *spdm_conte
             opaque_data,
             &opaque_data_size);
 
-        if (!ret) {
+        if (!ret || (opaque_data_size > meas_opaque_buffer_size - measurements_size)) {
             libspdm_reset_message_m(spdm_context, session_info);
             return libspdm_generate_error_response(
                 spdm_context, SPDM_ERROR_CODE_UNSPECIFIED,
@@ -420,15 +423,7 @@ libspdm_return_t libspdm_get_response_measurements(libspdm_context_t *spdm_conte
         }
     }
 
-    LIBSPDM_ASSERT(opaque_data_size <= (meas_opaque_buffer_size - measurements_size));
-
-    spdm_response_size =
-        sizeof(spdm_measurements_response_t) + measurements_size + SPDM_NONCE_SIZE +
-        sizeof(uint16_t) + opaque_data_size + signature_size;
-    if (spdm_request->header.spdm_version >= SPDM_MESSAGE_VERSION_13) {
-        spdm_response_size += SPDM_REQ_CONTEXT_SIZE;
-    }
-
+    spdm_response_size += measurements_size + opaque_data_size;
     LIBSPDM_ASSERT(*response_size >= spdm_response_size);
 
     *response_size = spdm_response_size;

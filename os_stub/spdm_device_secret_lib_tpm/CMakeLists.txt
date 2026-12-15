@@ -19,7 +19,7 @@ function(libspdm_validate_tpm_slot_ids PREFIX SLOT_IDS OUT_MASK)
     set(HAS_SLOT_0 FALSE)
 
     foreach(SLOT_ID ${SLOT_IDS})
-        if(SLOT_ID LESS 0 OR SLOT_ID GREATER 7)
+        if(NOT SLOT_ID MATCHES "^[0-7]$")
             message(FATAL_ERROR "${PREFIX} slot id ${SLOT_ID} is invalid. Valid SPDM slot IDs are 0..7")
         endif()
 
@@ -106,9 +106,41 @@ endif()
 libspdm_validate_tpm_slot_ids("LIBSPDM_TPM_REQUESTER_SLOT_IDS" "${LIBSPDM_TPM_REQUESTER_SLOT_IDS}" REQUESTER_SUPPORTED_SLOT_MASK)
 libspdm_validate_tpm_slot_ids("LIBSPDM_TPM_RESPONDER_SLOT_IDS" "${LIBSPDM_TPM_RESPONDER_SLOT_IDS}" RESPONDER_SUPPORTED_SLOT_MASK)
 
+# Restricted IAK used only for TPM2_Quote evidence in MEASUREMENTS.OpaqueData. Its certificate
+# chain is served on a dedicated SPDM slot that is never an SPDM signing slot. NONE reserves no
+# slot and disables Quote evidence, for configurations that use the slots for signing.
+# Defaults follow TCG "TPM 2.0 Keys for Device Identity and Attestation" v1.10:
+# IAK handle 0x81020001 (sec. 7.3.1), IAK certificate chain NV 0x01C90100 (sec. 7.3.2).
+set(LIBSPDM_TPM_IAK_SLOT_ID "5" CACHE STRING "SPDM slot ID of the TPM IAK certificate chain (1..7), or NONE")
+set(LIBSPDM_TPM_IAK_HANDLE "0x81020001" CACHE STRING "TPM persistent handle of the restricted IAK")
+set(LIBSPDM_TPM_IAK_CERTCHAIN "0x01C90100" CACHE STRING "TPM NV index of the IAK certificate chain")
+# The sample omits the Root CA from its TCG DevID chains and reads it separately
+# to assemble SPDM chains. This default preserves the original sample NV address;
+# it is not a TCG-assigned Root CA index.
+set(LIBSPDM_TPM_ROOT_CERT "0x1500000" CACHE STRING "Sample TPM NV index of the Root CA certificate (DER)")
+
+# SPDM slot IDs are 0..7: this out-of-range value marks a disabled IAK slot.
+set(LIBSPDM_TPM_IAK_SLOT_NONE "0xFF")
+if(LIBSPDM_TPM_IAK_SLOT_ID STREQUAL "NONE")
+    set(IAK_SLOT_DEFINE "LIBSPDM_TPM_IAK_SLOT_NONE")
+    set(IAK_SLOT_VALUE "${LIBSPDM_TPM_IAK_SLOT_NONE}")
+else()
+    if(NOT LIBSPDM_TPM_IAK_SLOT_ID MATCHES "^[1-7]$")
+        message(FATAL_ERROR "LIBSPDM_TPM_IAK_SLOT_ID ${LIBSPDM_TPM_IAK_SLOT_ID} is invalid. Valid IAK slot IDs are 1..7, or NONE")
+    endif()
+    if(";${LIBSPDM_TPM_RESPONDER_SLOT_IDS};" MATCHES ";${LIBSPDM_TPM_IAK_SLOT_ID};")
+        message(FATAL_ERROR "LIBSPDM_TPM_IAK_SLOT_ID ${LIBSPDM_TPM_IAK_SLOT_ID} must not be an SPDM signing slot (LIBSPDM_TPM_RESPONDER_SLOT_IDS); use NONE without TPM Quote evidence")
+    endif()
+    set(IAK_SLOT_DEFINE "${LIBSPDM_TPM_IAK_SLOT_ID}")
+    set(IAK_SLOT_VALUE "${LIBSPDM_TPM_IAK_SLOT_ID}")
+endif()
+# The value of LIBSPDM_TPM_IAK_SLOT_ID, for the pkg-config flags of the top-level project.
+set(LIBSPDM_TPM_IAK_SLOT_VALUE "${IAK_SLOT_VALUE}" PARENT_SCOPE)
+
 message(STATUS "TPM Configuration:")
 message(STATUS "  Requester configured slots: ${LIBSPDM_TPM_REQUESTER_SLOT_IDS}")
 message(STATUS "  Responder configured slots: ${LIBSPDM_TPM_RESPONDER_SLOT_IDS}")
+message(STATUS "  Responder IAK slot: ${LIBSPDM_TPM_IAK_SLOT_ID}")
 
 # Generate keys.h content dynamically
 set(KEYS_H_CONTENT "/**\n")
@@ -127,6 +159,7 @@ set(KEYS_H_CONTENT "${KEYS_H_CONTENT}#define LIBSPDM_TPM_RESPONDER_SUPPORTED_SLO
 
 # Generate requester handle definitions
 set(KEYS_H_CONTENT "${KEYS_H_CONTENT}/* TPM Requester Handles */\n")
+set(REQUESTER_CERTCHAIN_ENTRIES "")
 math(EXPR REQUESTER_MAX_INDEX "${REQUESTER_SLOT_COUNT} - 1")
 foreach(INDEX RANGE ${REQUESTER_MAX_INDEX})
     list(GET LIBSPDM_TPM_REQUESTER_SLOT_IDS ${INDEX} SLOT_ID)
@@ -134,7 +167,9 @@ foreach(INDEX RANGE ${REQUESTER_MAX_INDEX})
     list(GET LIBSPDM_TPM_REQUESTER_CERTCHAINS ${INDEX} CERTCHAIN)
     set(KEYS_H_CONTENT "${KEYS_H_CONTENT}#define LIBSPDM_TPM_HANDLE_REQUESTER_HANDLE_SLOT_${SLOT_ID} \"handle:${HANDLE}\"\n")
     set(KEYS_H_CONTENT "${KEYS_H_CONTENT}#define LIBSPDM_TPM_HANDLE_REQUESTER_CERTCHAIN_SLOT_${SLOT_ID} ${CERTCHAIN}\n")
+    string(APPEND REQUESTER_CERTCHAIN_ENTRIES " [${SLOT_ID}] = LIBSPDM_TPM_HANDLE_REQUESTER_CERTCHAIN_SLOT_${SLOT_ID},")
 endforeach()
+string(APPEND KEYS_H_CONTENT "#define LIBSPDM_TPM_REQUESTER_CERTCHAINS_BY_SLOT {${REQUESTER_CERTCHAIN_ENTRIES} }\n")
 
 set(KEYS_H_CONTENT "${KEYS_H_CONTENT}\n/* TPM Responder Handles */\n")
 math(EXPR RESPONDER_MAX_INDEX "${RESPONDER_SLOT_COUNT} - 1")
@@ -146,10 +181,20 @@ foreach(INDEX RANGE ${RESPONDER_MAX_INDEX})
     set(KEYS_H_CONTENT "${KEYS_H_CONTENT}#define LIBSPDM_TPM_HANDLE_RESPONDER_CERTCHAIN_SLOT_${SLOT_ID} ${CERTCHAIN}\n")
 endforeach()
 
+set(KEYS_H_CONTENT "${KEYS_H_CONTENT}\n/* TPM IAK (restricted, TPM2_Quote only, never an SPDM signing key) */\n")
+set(KEYS_H_CONTENT "${KEYS_H_CONTENT}/* Not an SPDM slot: no IAK slot and no TPM Quote evidence */\n")
+set(KEYS_H_CONTENT "${KEYS_H_CONTENT}#define LIBSPDM_TPM_IAK_SLOT_NONE ${LIBSPDM_TPM_IAK_SLOT_NONE}\n")
+set(KEYS_H_CONTENT "${KEYS_H_CONTENT}#define LIBSPDM_TPM_IAK_SLOT_ID ${IAK_SLOT_DEFINE}\n")
+set(KEYS_H_CONTENT "${KEYS_H_CONTENT}#define LIBSPDM_TPM_HANDLE_IAK \"handle:${LIBSPDM_TPM_IAK_HANDLE}\"\n")
+set(KEYS_H_CONTENT "${KEYS_H_CONTENT}#define LIBSPDM_TPM_HANDLE_IAK_CERTCHAIN ${LIBSPDM_TPM_IAK_CERTCHAIN}\n")
+set(KEYS_H_CONTENT "${KEYS_H_CONTENT}#define LIBSPDM_TPM_HANDLE_ROOT_CERT ${LIBSPDM_TPM_ROOT_CERT}\n")
+
 # Write the generated keys.h file
 file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/keys.h "${KEYS_H_CONTENT}")
 
+find_package(Threads REQUIRED)
 add_library(spdm_device_secret_lib_tpm STATIC "")
+target_link_libraries(spdm_device_secret_lib_tpm PUBLIC Threads::Threads)
 
 target_include_directories(spdm_device_secret_lib_tpm
     PRIVATE
@@ -167,7 +212,7 @@ target_sources(spdm_device_secret_lib_tpm
         ../spdm_device_secret_lib_sample/endpointinfo.c
         ../spdm_device_secret_lib_sample/event.c
         ../spdm_device_secret_lib_sample/key_ex.c
-        ../spdm_device_secret_lib_sample/key_pair.c
+        key_pair.c
         meas.c
         lib.c
         ../spdm_device_secret_lib_sample/psk.c

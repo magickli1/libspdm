@@ -121,15 +121,12 @@ bool libspdm_gen_csr_without_reset(uint32_t base_hash_algo, uint32_t base_asym_a
 
     csr_buffer_size = *csr_len;
 
-    void *cert;
-    const uint8_t *x509_ca_cert_der;
+    void *leaf_cert;
     void *x509_ca_cert;
-    size_t x509_ca_cert_len;
-    size_t cert_size;
+    size_t leaf_cert_size;
 
     context = NULL;
-    cert = NULL;
-    x509_ca_cert_der = NULL;
+    leaf_cert = NULL;
     x509_ca_cert = NULL;
     result = false;
 
@@ -138,18 +135,13 @@ bool libspdm_gen_csr_without_reset(uint32_t base_hash_algo, uint32_t base_asym_a
         goto cleanup;
     }
 
-    if (!libspdm_tpm_read_nv(LIBSPDM_TPM_HANDLE_RESPONDER_CERTCHAIN_SLOT_0, &cert, &cert_size)) {
-        LIBSPDM_DEBUG((LIBSPDM_DEBUG_ERROR, "failed to read TPM responder cert chain for CSR\n"));
+    /* The slot 0 leaf from the chain in SPDM order, whatever NV layout holds it. */
+    if (!libspdm_read_responder_certificate(base_asym_algo, &leaf_cert, &leaf_cert_size)) {
+        LIBSPDM_DEBUG((LIBSPDM_DEBUG_ERROR, "failed to read TPM responder leaf cert for CSR\n"));
         goto cleanup;
     }
 
-    if (!libspdm_x509_get_cert_from_cert_chain(cert, cert_size, -1, &x509_ca_cert_der,
-                                               &x509_ca_cert_len)) {
-        LIBSPDM_DEBUG((LIBSPDM_DEBUG_ERROR, "failed to parse TPM responder cert chain for CSR\n"));
-        goto cleanup;
-    }
-
-    if (!libspdm_x509_construct_certificate(x509_ca_cert_der, x509_ca_cert_len,
+    if (!libspdm_x509_construct_certificate(leaf_cert, leaf_cert_size,
                                             (uint8_t **)&x509_ca_cert)) {
         LIBSPDM_DEBUG((LIBSPDM_DEBUG_ERROR, "failed to construct X509 responder leaf cert for CSR\n"));
         goto cleanup;
@@ -175,10 +167,10 @@ bool libspdm_gen_csr_without_reset(uint32_t base_hash_algo, uint32_t base_asym_a
 
 cleanup:
     if (context != NULL) {
-        libspdm_asym_free(base_asym_algo, context);
+        libspdm_tpm_free_key_context(context);
     }
-    if (cert != NULL) {
-        free(cert);
+    if (leaf_cert != NULL) {
+        free(leaf_cert);
     }
     if (x509_ca_cert != NULL) {
         libspdm_x509_free(x509_ca_cert);
