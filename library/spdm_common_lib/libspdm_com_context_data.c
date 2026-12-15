@@ -2687,6 +2687,14 @@ void libspdm_register_verify_spdm_cert_chain_func(
     context->local_context.verify_peer_spdm_cert_chain = verify_spdm_cert_chain;
 }
 
+libspdm_verify_spdm_cert_chain_func libspdm_get_verify_spdm_cert_chain_func(void *spdm_context)
+{
+    libspdm_context_t *context;
+
+    context = spdm_context;
+    return context->local_context.verify_peer_spdm_cert_chain;
+}
+
 size_t libspdm_get_sizeof_required_scratch_buffer (void *spdm_context)
 {
     libspdm_context_t *context;
@@ -3290,3 +3298,35 @@ void libspdm_register_event_callback(void *context,
     spdm_context->process_event = process_event_func;
 }
 #endif /* LIBSPDM_EVENT_RECIPIENT_SUPPORT */
+
+#if LIBSPDM_MEAS_COLLECTION_OPAQUE_SUPPORT
+void *libspdm_get_measurement_collection_opaque_buffer(void *spdm_context, size_t *capacity)
+{
+    libspdm_context_t *context;
+
+    context = spdm_context;
+    if (capacity != NULL) {
+        *capacity = 0;
+    }
+    if ((context == NULL) || (capacity == NULL) || (context->measurement_opaque_output == NULL)) {
+        return NULL;
+    }
+    *capacity = context->measurement_opaque_output->capacity;
+    return context->measurement_opaque_output->buffer;
+}
+
+libspdm_return_t libspdm_set_measurement_collection_opaque_size(void *spdm_context, size_t size)
+{
+    libspdm_context_t *context;
+
+    context = spdm_context;
+    if ((context == NULL) || (context->measurement_opaque_output == NULL)) {
+        return LIBSPDM_STATUS_INVALID_STATE_LOCAL;
+    }
+    if (size > context->measurement_opaque_output->capacity) {
+        return LIBSPDM_STATUS_BUFFER_TOO_SMALL;
+    }
+    context->measurement_opaque_output->size = size;
+    return LIBSPDM_STATUS_SUCCESS;
+}
+#endif /* LIBSPDM_MEAS_COLLECTION_OPAQUE_SUPPORT */

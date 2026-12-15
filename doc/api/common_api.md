@@ -410,3 +410,136 @@ Enumeration value used for the `libspdm_set_data` and/or `libspdm_get_data` func
     - `LIBSPDM_DATA_LOCATION_SESSION`
         - Shall be set from `libspdm_encap_flow_handler_func` while that session's
           `encap_flow_type` is `LIBSPDM_ENCAP_FLOW_SESS_MUT_AUTH`.
+
+---
+### libspdm_get_verify_spdm_cert_chain_func
+---
+
+### Description
+Returns the function registered with `libspdm_register_verify_spdm_cert_chain_func`.
+
+### Parameters
+
+**spdm_context**<br/>
+The SPDM context.
+
+### Details
+Returns NULL if no function is registered. An integrator that swaps in its own verifier for one
+`GET_CERTIFICATE`, for example to check a TPM attestation key certificate, restores the previous
+verifier with the returned value.
+<br/><br/>
+
+---
+### libspdm_get_peer_used_cert_chain_hash
+---
+
+### Description
+Returns the hash of the peer certificate chain that libspdm uses for a slot: the chain whose leaf
+key verifies responses signed with that slot.
+
+### Parameters
+
+**spdm_context**<br/>
+The SPDM context.
+
+**slot_id**<br/>
+The slot of the certificate chain.
+
+**hash**<br/>
+A buffer to hold the hash.
+
+**hash_size**<br/>
+On input, the size in bytes of `hash`. On output, the size of the hash.
+
+### Details
+- The hash uses the negotiated BaseHashAlgo over the chain as `libspdm_get_certificate` returns it,
+  including the `spdm_cert_chain_t` header. It is available whether or not
+  `LIBSPDM_RECORD_TRANSCRIPT_DATA_SUPPORT` is set.
+- Returns false if `slot_id` is invalid, no certificate chain is recorded for the slot, or `hash`
+  is too small.
+<br/><br/>
+
+---
+### libspdm_verify_peer_cert_chain_authority
+---
+
+### Description
+Checks that a peer certificate chain is issued by a root certificate provisioned with
+`LIBSPDM_DATA_PEER_PUBLIC_ROOT_CERT`. Available when `LIBSPDM_CERT_PARSE_SUPPORT` is 1.
+
+### Parameters
+
+**spdm_context**<br/>
+The SPDM context.
+
+**cert_chain_buffer**<br/>
+The certificate chain, including the `spdm_cert_chain_t` header.
+
+**cert_chain_buffer_size**<br/>
+The size, in bytes, of `cert_chain_buffer`.
+
+**trust_anchor**<br/>
+If not NULL, receives the provisioned root certificate that issued the chain.
+
+**trust_anchor_size**<br/>
+If not NULL, receives the size, in bytes, of that root certificate.
+
+### Details
+- This is the root check of the default `GET_CERTIFICATE` verification, so that a registered
+  verifier can apply the same trust anchors.
+- It checks only the root. Chain integrity, the leaf certificate and the certificate model are
+  the caller's to verify.
+- Returns false if no root certificate is provisioned, no BaseHashAlgo is negotiated, or
+  `cert_chain_buffer` is too short to hold the `spdm_cert_chain_t` header and the root hash.
+<br/><br/>
+
+---
+### libspdm_get_measurement_collection_opaque_buffer
+---
+
+### Description
+Returns the buffer in which `libspdm_measurement_collection()` can write the OpaqueData of the
+MEASUREMENTS response it is collecting for, for example a TPM Quote over the reported PCRs.
+Available when `LIBSPDM_MEAS_COLLECTION_OPAQUE_SUPPORT` is 1 (the default with
+`LIBSPDM_TPM_SUPPORT` and MEAS_CAP).
+
+### Parameters
+
+**spdm_context**<br/>
+The SPDM context.
+
+**capacity**<br/>
+Receives the size, in bytes, of the buffer, at most `SPDM_MAX_OPAQUE_DATA_SIZE`.
+
+### Details
+Only valid while the Responder is inside `libspdm_measurement_collection()`. Elsewhere it returns
+NULL and sets `capacity` to 0.
+<br/><br/>
+
+---
+### libspdm_set_measurement_collection_opaque_size
+---
+
+### Description
+Commits the size of the OpaqueData written to the buffer from
+`libspdm_get_measurement_collection_opaque_buffer`. Available when
+`LIBSPDM_MEAS_COLLECTION_OPAQUE_SUPPORT` is 1.
+
+### Parameters
+
+**spdm_context**<br/>
+The SPDM context.
+
+**size**<br/>
+The size, in bytes, of the OpaqueData.
+
+### Details
+- Returns `LIBSPDM_STATUS_INVALID_STATE_LOCAL` outside `libspdm_measurement_collection()`, and
+  `LIBSPDM_STATUS_BUFFER_TOO_SMALL` if `size` exceeds the buffer capacity.
+- The data must be one complete OpaqueDataFmt1 general opaque data table. Once a non-zero size is
+  committed, it becomes the response OpaqueData and `libspdm_measurement_opaque_data()` is not
+  called.
+- libspdm returns an `Unspecified` error instead of the response if the connection did not
+  negotiate OpaqueDataFmt1 at SPDM 1.2 or later, if the table is malformed, or if it does not
+  fit in the response.
+<br/><br/>

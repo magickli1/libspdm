@@ -67,6 +67,7 @@ set(X509_IGNORE_TIME ${X509_IGNORE_TIME} CACHE STRING "Choose if libspdm-provide
 set(DEVICE ${DEVICE} CACHE STRING "Choose the test device: sample tpm, and default is sample" FORCE)
 
 option(LIBSPDM_TPM_SUPPORT "Add TPM support in crypt_ext" OFF)
+option(LIBSPDM_MEAS_COLLECTION_OPAQUE_SUPPORT "Let measurement collection return MEASUREMENTS OpaqueData (always on with LIBSPDM_TPM_SUPPORT)" OFF)
 
 if(NOT GCOV)
     set(GCOV "OFF")
@@ -274,6 +275,10 @@ if (LIBSPDM_TPM_SUPPORT)
     endif ()
     message(STATUS "crypt_ext tpm supported enabled")
     list(APPEND LIBSPDM_CONFIG_DEFINITIONS LIBSPDM_TPM_SUPPORT=1)
+endif()
+
+if (LIBSPDM_MEAS_COLLECTION_OPAQUE_SUPPORT)
+    list(APPEND LIBSPDM_CONFIG_DEFINITIONS LIBSPDM_MEAS_COLLECTION_OPAQUE_SUPPORT=1)
 endif()
 
 if (X509_IGNORE_CRITICAL STREQUAL "ON")

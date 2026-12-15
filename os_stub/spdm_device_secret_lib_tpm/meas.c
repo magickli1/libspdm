@@ -617,6 +617,12 @@ successful_return:
 }
 
 size_t libspdm_secret_lib_meas_opaque_data_size;
+#if LIBSPDM_MEAS_COLLECTION_OPAQUE_SUPPORT
+/* Test hook of the sample secret lib, defined so that the shared unit tests link. This backend
+ * produces its own collection OpaqueData and ignores it. */
+const void *g_libspdm_meas_collection_opaque_data = NULL;
+size_t g_libspdm_meas_collection_opaque_data_size = 0;
+#endif
 
 bool libspdm_measurement_opaque_data(
     void *spdm_context,
