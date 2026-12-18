@@ -112,14 +112,49 @@ tpm2_load -C 0x81000000 -u "${TPM_DIR}/resp.pub" -r "${TPM_DIR}/resp.priv" -c "$
 tpm2_evictcontrol -C o -c "${TPM_DIR}/resp.ctx" 0x81000021
 tpm2_flushcontext -t
 
-echo "[INFO] Importing Requester key to 0x81000011..."
-tpm2_import -C 0x81000000 -G ecc256:ecdsa -i "${REQ_KEY}" -u "${TPM_DIR}/req.pub" -r "${TPM_DIR}/req.priv"
-tpm2_flushcontext -t
-tpm2_load -C 0x81000000 -u "${TPM_DIR}/req.pub" -r "${TPM_DIR}/req.priv" -c "${TPM_DIR}/req.ctx"
-tpm2_evictcontrol -C o -c "${TPM_DIR}/req.ctx" 0x81000011
+# A second requester identity exercises per-slot key and NV selection.
+for id in 11 14; do
+    case "$id" in
+        11) key="$REQ_KEY" ;;
+        14) key="${LIBSPDM_ROOT}/unit_test/sample_key/ecp256/end_requester4.key" ;;
+    esac
+    echo "[INFO] Importing Requester key to 0x810000${id}..."
+    tpm2_import -C 0x81000000 -G ecc256:ecdsa -i "$key" -u "${TPM_DIR}/req$id.pub" -r "${TPM_DIR}/req$id.priv"
+    tpm2_flushcontext -t
+    tpm2_load -C 0x81000000 -u "${TPM_DIR}/req$id.pub" -r "${TPM_DIR}/req$id.priv" -c "${TPM_DIR}/req$id.ctx"
+    tpm2_evictcontrol -C o -c "${TPM_DIR}/req$id.ctx" "0x810000${id}"
+    tpm2_flushcontext -t
+done
+
+echo "[INFO] Provisioning restricted IAK 0x81020001..."
+tpm2_createprimary -C e -g sha256 -G ecc256:ecdsa-sha256:null \
+    -a 'fixedtpm|fixedparent|sensitivedataorigin|userwithauth|restricted|sign' \
+    -c "${TPM_DIR}/iak.ctx"
+tpm2_evictcontrol -C o -c "${TPM_DIR}/iak.ctx" 0x81020001
 tpm2_flushcontext -t
 
-echo "[INFO] Provisioning Certificate NV Indices (0x1500021 and 0x1500011)..."
+# Keep the RSA test IAK off the TCG IDevID leaf range.
+echo "[INFO] Provisioning restricted RSA-PSS test IAK 0x81020012..."
+tpm2_createprimary -C e -g sha256 -G rsa2048:rsapss-sha256:null \
+    -a 'fixedtpm|fixedparent|sensitivedataorigin|userwithauth|restricted|sign' \
+    -c "${TPM_DIR}/rsa_iak.ctx"
+tpm2_evictcontrol -C o -c "${TPM_DIR}/rsa_iak.ctx" 0x81020012
+tpm2_flushcontext -t
+
+# Distinct fixed signing schemes must not be grouped as interchangeable RSA keys.
+for scheme in rsassa rsapss; do
+    case "$scheme" in
+        rsassa) handle=0x81020004 ;;
+        rsapss) handle=0x81020005 ;;
+    esac
+    echo "[INFO] Provisioning $scheme signing test key $handle..."
+    tpm2_createprimary -C o -g sha256 -G "rsa2048:${scheme}-sha256:null" \
+        -a 'fixedtpm|fixedparent|sensitivedataorigin|userwithauth|sign' -c "${TPM_DIR}/rsa_sign.ctx"
+    tpm2_evictcontrol -C o -c "${TPM_DIR}/rsa_sign.ctx" "$handle"
+    tpm2_flushcontext -t
+done
+
+echo "[INFO] Provisioning Certificate NV Indices (0x1500021, 0x1500011 and 0x1500014)..."
 RESP_CERT_SIZE=$(stat -c %s "${RESP_CERT}")
 REQ_CERT_SIZE=$(stat -c %s "${REQ_CERT}")
 
@@ -129,9 +164,14 @@ tpm2_nvwrite -C o -i "${RESP_CERT}" 0x1500021
 tpm2_nvdefine -C o -s "${REQ_CERT_SIZE}" -a "ownerread|ownerwrite|authread|authwrite|ppread|ppwrite" 0x1500011
 tpm2_nvwrite -C o -i "${REQ_CERT}" 0x1500011
 
-echo "[INFO] Extending PCRs 0 and 1..."
+REQ_CERT4="${LIBSPDM_ROOT}/unit_test/sample_key/ecp256/bundle_requester.certchain4.der"
+tpm2_nvdefine -C o -s "$(stat -c %s "$REQ_CERT4")" -a "ownerread|ownerwrite|authread|authwrite|ppread|ppwrite" 0x1500014
+tpm2_nvwrite -C o -i "$REQ_CERT4" 0x1500014
+
+echo "[INFO] Extending PCRs 0, 1 and 14..."
 tpm2_pcrextend 0:sha256=1111111111111111111111111111111111111111111111111111111111111111
 tpm2_pcrextend 1:sha256=2222222222222222222222222222222222222222222222222222222222222222
+tpm2_pcrextend 14:sha256=3333333333333333333333333333333333333333333333333333333333333333
 
 echo "[INFO] Executing test binary: ${TEST_BIN}..."
 "${TEST_BIN}"

@@ -27,6 +27,20 @@
 #define LIBSPDM_ENABLE_CAPABILITY_MEAS_CAP 1
 #endif
 
+/* When LIBSPDM_MEAS_COLLECTION_OPAQUE_SUPPORT is 1, libspdm_measurement_collection() may return the
+ * MEASUREMENTS OpaqueData itself (for example a TPM Quote over the reported PCRs) through
+ * libspdm_get_measurement_collection_opaque_buffer(). The Responder then uses
+ * SPDM_MAX_OPAQUE_DATA_SIZE more bytes of stack in GET_MEASUREMENTS. When 0, OpaqueData comes
+ * only from libspdm_measurement_opaque_data(). It requires LIBSPDM_ENABLE_CAPABILITY_MEAS_CAP and
+ * defaults to 1 when LIBSPDM_TPM_SUPPORT is enabled. */
+#ifndef LIBSPDM_MEAS_COLLECTION_OPAQUE_SUPPORT
+#if defined(LIBSPDM_TPM_SUPPORT) && LIBSPDM_TPM_SUPPORT && LIBSPDM_ENABLE_CAPABILITY_MEAS_CAP
+#define LIBSPDM_MEAS_COLLECTION_OPAQUE_SUPPORT 1
+#else
+#define LIBSPDM_MEAS_COLLECTION_OPAQUE_SUPPORT 0
+#endif
+#endif
+
 #ifndef LIBSPDM_ENABLE_VENDOR_DEFINED_MESSAGES
 #define LIBSPDM_ENABLE_VENDOR_DEFINED_MESSAGES 1
 #endif

@@ -76,14 +76,10 @@ static bool libspdm_rsa_sign_with_padding(libspdm_key_context *ctx, const EVP_MD
         return false;
     }
 
-    /* For PSS padding, set additional parameters */
+    /* For PSS padding, set additional parameters. MGF1 defaults to the signature digest; some
+     * providers, such as tpm2, reject an explicit MGF1 digest. */
     if (padding == RSA_PKCS1_PSS_PADDING) {
         rc = EVP_PKEY_CTX_set_signature_md(pctx, evp_md);
-        if (rc != 1) {
-            EVP_PKEY_CTX_free(pctx);
-            return false;
-        }
-        rc = EVP_PKEY_CTX_set_rsa_mgf1_md(pctx, evp_md);
         if (rc != 1) {
             EVP_PKEY_CTX_free(pctx);
             return false;
@@ -408,7 +404,9 @@ bool libspdm_rsa_pkcs1_sign_with_nid(void *rsa_context, size_t hash_nid,
 
     /* Determine required signature size to match legacy behavior */
     {
-        size_t need = (size_t)EVP_PKEY_size(ctx->evp_pkey);
+        /* The modulus size: EVP_PKEY_size() of a provider key, such as a TPM key, may be the
+         * largest size the provider supports. */
+        size_t need = ((size_t)EVP_PKEY_get_bits(ctx->evp_pkey) + 7) / 8;
         if ((signature == NULL) || (*sig_size < need)) {
             *sig_size = need;
             return false;
@@ -558,7 +556,9 @@ bool libspdm_rsa_pss_sign(void *rsa_context, size_t hash_nid,
 
     /* Determine required signature size to match legacy behavior */
     {
-        size_t need = (size_t)EVP_PKEY_size(ctx->evp_pkey);
+        /* The modulus size: EVP_PKEY_size() of a provider key, such as a TPM key, may be the
+         * largest size the provider supports. */
+        size_t need = ((size_t)EVP_PKEY_get_bits(ctx->evp_pkey) + 7) / 8;
         if ((signature == NULL) || (*sig_size < need)) {
             *sig_size = need;
             return false;
@@ -695,7 +695,9 @@ static bool libspdm_rsa_pss_sign_digest_fips(void *rsa_context, size_t hash_nid,
 
     /* Determine required signature size to match legacy behavior */
     {
-        size_t need = (size_t)EVP_PKEY_size(ctx->evp_pkey);
+        /* The modulus size: EVP_PKEY_size() of a provider key, such as a TPM key, may be the
+         * largest size the provider supports. */
+        size_t need = ((size_t)EVP_PKEY_get_bits(ctx->evp_pkey) + 7) / 8;
         if ((signature == NULL) || (*sig_size < need)) {
             *sig_size = need;
             return false;
