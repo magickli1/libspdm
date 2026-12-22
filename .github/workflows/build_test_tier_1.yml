@@ -128,12 +128,15 @@ jobs:
             target: Release
 
           # Also replays the fuzzing seeds; see fuzz-libfuzzer-mbedtls-debug.
+          # Sample-device default leaves collection OpaqueData off. Enable it
+          # here so the MEASUREMENTS collector tests run without a TPM.
           - name: linux-x64-gcc-openssl-debug
             os: ubuntu-latest
             arch: x64
             toolchain: GCC
             crypto: openssl
             target: Debug
+            cflags: -DLIBSPDM_MEAS_COLLECTION_OPAQUE_SUPPORT=1
             seeds: 'true'
 
           - name: linux-aarch64-clang-openssl-debug

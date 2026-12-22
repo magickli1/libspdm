@@ -5440,6 +5440,315 @@ static void libspdm_test_session_limits_without_sessions_case90(void **state)
 #endif
 }
 
+static bool libspdm_test_verify_cert_chain_stub(void *spdm_context, uint8_t slot_id,
+                                                size_t cert_chain_size, const void *cert_chain,
+                                                const void **trust_anchor,
+                                                size_t *trust_anchor_size)
+{
+    return true;
+}
+
+/**
+ * Test 91: Register a certificate chain verifier, read it back, and clear it.
+ * Expected Behavior: libspdm_get_verify_spdm_cert_chain_func returns the registered function,
+ * NULL once NULL is registered, and NULL for a NULL context.
+ **/
+static void libspdm_test_get_verify_spdm_cert_chain_func_case91(void **state)
+{
+    libspdm_test_context_t *spdm_test_context;
+    libspdm_context_t *spdm_context;
+
+    spdm_test_context = *state;
+    spdm_context = spdm_test_context->spdm_context;
+    spdm_test_context->case_id = 0x5B;
+
+    assert_null(libspdm_get_verify_spdm_cert_chain_func(NULL));
+    libspdm_register_verify_spdm_cert_chain_func(spdm_context,
+                                                 libspdm_test_verify_cert_chain_stub);
+    assert_ptr_equal(libspdm_get_verify_spdm_cert_chain_func(spdm_context),
+                     libspdm_test_verify_cert_chain_stub);
+    libspdm_register_verify_spdm_cert_chain_func(spdm_context, NULL);
+    assert_null(libspdm_get_verify_spdm_cert_chain_func(spdm_context));
+}
+
+/**
+ * Test 92: Read the hash of the peer certificate chain that libspdm uses for a slot.
+ * Expected Behavior: an empty slot, an invalid slot and a short buffer return false. A recorded
+ * chain returns its BaseHashAlgo hash, computed over the chain when transcripts are recorded.
+ * Without transcripts, a stored hash without a leaf public key (extraction failed) returns false.
+ **/
+static void libspdm_test_get_peer_used_cert_chain_hash_case92(void **state)
+{
+    libspdm_test_context_t *spdm_test_context;
+    libspdm_context_t *spdm_context;
+    uint8_t expected[LIBSPDM_MAX_HASH_SIZE];
+    uint8_t hash[LIBSPDM_MAX_HASH_SIZE];
+    size_t hash_size;
+    size_t expected_size;
+    size_t required_size;
+    bool short_result;
+    bool result;
+
+    spdm_test_context = *state;
+    spdm_context = spdm_test_context->spdm_context;
+    spdm_test_context->case_id = 0x5C;
+
+    spdm_context->connection_info.algorithm.base_hash_algo = g_libspdm_use_hash_algo;
+    expected_size = libspdm_get_hash_size(g_libspdm_use_hash_algo);
+
+    hash_size = sizeof(hash);
+    assert_false(libspdm_get_peer_used_cert_chain_hash(spdm_context, 1, hash, &hash_size));
+    hash_size = sizeof(hash);
+    assert_false(libspdm_get_peer_used_cert_chain_hash(spdm_context, SPDM_MAX_SLOT_COUNT, hash,
+                                                       &hash_size));
+
+#if LIBSPDM_RECORD_TRANSCRIPT_DATA_SUPPORT
+    libspdm_set_mem(spdm_context->connection_info.peer_used_cert_chain[1].buffer, 64, 0x5B);
+    spdm_context->connection_info.peer_used_cert_chain[1].buffer_size = 64;
+    assert_true(libspdm_hash_all(g_libspdm_use_hash_algo,
+                                 spdm_context->connection_info.peer_used_cert_chain[1].buffer, 64,
+                                 expected));
+#else
+    libspdm_set_mem(expected, sizeof(expected), 0x5B);
+    libspdm_copy_mem(spdm_context->connection_info.peer_used_cert_chain[1].buffer_hash,
+                     sizeof(spdm_context->connection_info.peer_used_cert_chain[1].buffer_hash),
+                     expected, expected_size);
+    spdm_context->connection_info.peer_used_cert_chain[1].buffer_hash_size =
+        (uint32_t)expected_size;
+    hash_size = sizeof(hash);
+    assert_false(libspdm_get_peer_used_cert_chain_hash(spdm_context, 1, hash, &hash_size));
+    /* Any non-NULL key marks a successful extraction; it is cleared again below. */
+    spdm_context->connection_info.peer_used_cert_chain[1].leaf_cert_public_key = &hash_size;
+#endif /* LIBSPDM_RECORD_TRANSCRIPT_DATA_SUPPORT */
+
+    hash_size = expected_size - 1;
+    short_result = libspdm_get_peer_used_cert_chain_hash(spdm_context, 1, hash, &hash_size);
+    required_size = hash_size;
+    result = libspdm_get_peer_used_cert_chain_hash(spdm_context, 1, hash, &hash_size);
+#if !LIBSPDM_RECORD_TRANSCRIPT_DATA_SUPPORT
+    spdm_context->connection_info.peer_used_cert_chain[1].leaf_cert_public_key = NULL;
+#endif /* !LIBSPDM_RECORD_TRANSCRIPT_DATA_SUPPORT */
+    assert_false(short_result);
+    assert_int_equal(required_size, expected_size);
+    assert_true(result);
+    assert_int_equal(hash_size, expected_size);
+    assert_memory_equal(hash, expected, expected_size);
+}
+
+/**
+ * Test 93: Check a peer certificate chain against the provisioned root certificates.
+ * Expected Behavior: without a provisioned root the check fails. With the chain's root provisioned
+ * it passes and returns that root as the trust anchor. A buffer too short for the header and the
+ * root hash, or a context without a negotiated BaseHashAlgo, fails without reading the chain.
+ * Skipped if LIBSPDM_CERT_PARSE_SUPPORT is disabled.
+ **/
+static void libspdm_test_verify_peer_cert_chain_authority_case93(void **state)
+{
+#if LIBSPDM_CERT_PARSE_SUPPORT
+    libspdm_test_context_t *spdm_test_context;
+    libspdm_context_t *spdm_context;
+    void *data;
+    size_t data_size;
+    void *hash;
+    size_t hash_size;
+    const uint8_t *root_cert;
+    size_t root_cert_size;
+    const void *trust_anchor;
+    size_t trust_anchor_size;
+
+    spdm_test_context = *state;
+    spdm_context = spdm_test_context->spdm_context;
+    spdm_test_context->case_id = 0x5D;
+
+    spdm_context->connection_info.algorithm.base_hash_algo = g_libspdm_use_hash_algo;
+    spdm_context->connection_info.algorithm.base_asym_algo = g_libspdm_use_asym_algo;
+    if (!libspdm_read_responder_public_certificate_chain(g_libspdm_use_hash_algo,
+                                                         g_libspdm_use_asym_algo, &data,
+                                                         &data_size, &hash, &hash_size)) {
+        assert(false);
+    }
+
+    assert_false(libspdm_verify_peer_cert_chain_authority(spdm_context, data, data_size, NULL,
+                                                          NULL));
+
+    assert_true(libspdm_x509_get_cert_from_cert_chain(
+                    (const uint8_t *)data + sizeof(spdm_cert_chain_t) + hash_size,
+                    data_size - sizeof(spdm_cert_chain_t) - hash_size, 0, &root_cert,
+                    &root_cert_size));
+    spdm_context->local_context.peer_root_cert_provision[0] = root_cert;
+    spdm_context->local_context.peer_root_cert_provision_size[0] = root_cert_size;
+    trust_anchor = NULL;
+    trust_anchor_size = 0;
+    assert_true(libspdm_verify_peer_cert_chain_authority(spdm_context, data, data_size,
+                                                         &trust_anchor, &trust_anchor_size));
+    assert_ptr_equal(trust_anchor, root_cert);
+    assert_int_equal(trust_anchor_size, root_cert_size);
+
+    /* A received root shorter than the provisioned root is rejected, even when the bytes after
+     * it in the chain would extend it to the provisioned root and the root hash matches. */
+    {
+        uint8_t *chain_copy;
+        uint8_t *longer_root;
+        size_t root_offset;
+
+        root_offset = (size_t)(root_cert - (const uint8_t *)data);
+        assert_true(root_offset + root_cert_size < data_size);
+        chain_copy = malloc(data_size);
+        longer_root = malloc(root_cert_size + 1);
+        assert_non_null(chain_copy);
+        assert_non_null(longer_root);
+        libspdm_copy_mem(chain_copy, data_size, data, data_size);
+        libspdm_copy_mem(longer_root, root_cert_size + 1, root_cert, root_cert_size + 1);
+        assert_true(libspdm_hash_all(g_libspdm_use_hash_algo, longer_root, root_cert_size + 1,
+                                     chain_copy + sizeof(spdm_cert_chain_t)));
+        spdm_context->local_context.peer_root_cert_provision[0] = longer_root;
+        spdm_context->local_context.peer_root_cert_provision_size[0] = root_cert_size + 1;
+        assert_false(libspdm_verify_peer_cert_chain_authority(spdm_context, chain_copy,
+                                                              data_size, NULL, NULL));
+        spdm_context->local_context.peer_root_cert_provision[0] = root_cert;
+        spdm_context->local_context.peer_root_cert_provision_size[0] = root_cert_size;
+        free(longer_root);
+        free(chain_copy);
+    }
+
+    /* A buffer without room for the header and the root hash is rejected before any read. */
+    assert_false(libspdm_verify_peer_cert_chain_authority(
+                     spdm_context, data, sizeof(spdm_cert_chain_t) + hash_size, NULL, NULL));
+    assert_false(libspdm_verify_peer_cert_chain_authority(spdm_context, data, 1, NULL, NULL));
+
+    /* Without a negotiated BaseHashAlgo there is no root hash to compare. */
+    spdm_context->connection_info.algorithm.base_hash_algo = 0;
+    assert_false(libspdm_verify_peer_cert_chain_authority(spdm_context, data, data_size, NULL,
+                                                          NULL));
+    spdm_context->connection_info.algorithm.base_hash_algo = g_libspdm_use_hash_algo;
+
+    spdm_context->local_context.peer_root_cert_provision[0] = NULL;
+    spdm_context->local_context.peer_root_cert_provision_size[0] = 0;
+    free(data);
+#else
+    skip();
+#endif /* LIBSPDM_CERT_PARSE_SUPPORT */
+}
+
+#if LIBSPDM_MEAS_COLLECTION_OPAQUE_SUPPORT
+static void libspdm_test_measurement_collection_opaque_case95(void **state)
+{
+    libspdm_test_context_t *spdm_test_context = *state;
+    libspdm_context_t *spdm_context = spdm_test_context->spdm_context;
+    uint8_t buffer[SPDM_MAX_OPAQUE_DATA_SIZE + 16];
+    libspdm_measurement_opaque_output_t output = {0};
+    size_t capacity = sizeof(buffer);
+    const size_t record_size = 4;
+
+    output.buffer = buffer;
+    output.capacity = 16;
+
+    assert_null(libspdm_get_measurement_collection_opaque_buffer(spdm_context, record_size,
+                                                                 &capacity));
+    assert_int_equal(capacity, 0);
+    assert_int_equal(libspdm_set_measurement_collection_opaque_size(spdm_context, 1),
+                     LIBSPDM_STATUS_INVALID_STATE_LOCAL);
+
+    spdm_context->measurement_opaque_output = &output;
+    assert_null(libspdm_get_measurement_collection_opaque_buffer(spdm_context, record_size, NULL));
+    assert_int_equal(libspdm_set_measurement_collection_opaque_size(spdm_context, 1),
+                     LIBSPDM_STATUS_INVALID_STATE_LOCAL);
+    assert_null(libspdm_get_measurement_collection_opaque_buffer(spdm_context, output.capacity,
+                                                                 &capacity));
+    assert_int_equal(capacity, 0);
+    assert_null(libspdm_get_measurement_collection_opaque_buffer(spdm_context, output.capacity + 1,
+                                                                 &capacity));
+    assert_int_equal(capacity, 0);
+    assert_ptr_equal(libspdm_get_measurement_collection_opaque_buffer(spdm_context, record_size,
+                                                                      &capacity),
+                     buffer + record_size);
+    assert_int_equal(capacity, output.capacity - record_size);
+    assert_null(libspdm_get_measurement_collection_opaque_buffer(spdm_context, record_size + 1,
+                                                                 &capacity));
+    assert_int_equal(capacity, 0);
+    assert_ptr_equal(libspdm_get_measurement_collection_opaque_buffer(spdm_context, record_size,
+                                                                      &capacity),
+                     buffer + record_size);
+    assert_int_equal(capacity, output.capacity - record_size);
+    assert_int_equal(libspdm_set_measurement_collection_opaque_size(spdm_context, capacity),
+                     LIBSPDM_STATUS_SUCCESS);
+    assert_int_equal(output.size, capacity);
+    assert_int_equal(libspdm_set_measurement_collection_opaque_size(spdm_context, capacity + 1),
+                     LIBSPDM_STATUS_BUFFER_TOO_SMALL);
+    assert_int_equal(output.size, capacity);
+    assert_int_equal(libspdm_set_measurement_collection_opaque_size(spdm_context, 0),
+                     LIBSPDM_STATUS_SUCCESS);
+    assert_int_equal(output.size, 0);
+
+    /* A larger response still cannot carry more than SPDM_MAX_OPAQUE_DATA_SIZE. */
+    output.reserved = false;
+    output.capacity = sizeof(buffer);
+    assert_ptr_equal(libspdm_get_measurement_collection_opaque_buffer(spdm_context, 0, &capacity),
+                     buffer);
+    assert_int_equal(capacity, SPDM_MAX_OPAQUE_DATA_SIZE);
+    assert_int_equal(libspdm_set_measurement_collection_opaque_size(spdm_context, capacity + 1),
+                     LIBSPDM_STATUS_BUFFER_TOO_SMALL);
+    spdm_context->measurement_opaque_output = NULL;
+}
+#endif
+
+/**
+ * Test 95: libspdm_reset_context clears the peer certificate chain hash of the previous
+ * connection.
+ * Expected Behavior: after a slot has a recorded chain hash, libspdm_reset_context makes
+ * libspdm_get_peer_used_cert_chain_hash return false. Setting BaseHashAlgo again, as a new
+ * connection does, still does not return the previous chain hash.
+ **/
+static void libspdm_test_reset_context_peer_cert_chain_hash_case95(void **state)
+{
+    libspdm_test_context_t *spdm_test_context;
+    libspdm_context_t *spdm_context;
+    uint8_t hash[LIBSPDM_MAX_HASH_SIZE];
+    size_t hash_size;
+#if !LIBSPDM_RECORD_TRANSCRIPT_DATA_SUPPORT
+    void *data;
+    size_t data_size;
+    void *cert_hash;
+    size_t cert_hash_size;
+#endif /* !LIBSPDM_RECORD_TRANSCRIPT_DATA_SUPPORT */
+
+    spdm_test_context = *state;
+    spdm_context = spdm_test_context->spdm_context;
+    spdm_test_context->case_id = 0x5F;
+
+    spdm_context->connection_info.algorithm.base_hash_algo = g_libspdm_use_hash_algo;
+
+#if LIBSPDM_RECORD_TRANSCRIPT_DATA_SUPPORT
+    libspdm_set_mem(spdm_context->connection_info.peer_used_cert_chain[1].buffer, 64, 0x5B);
+    spdm_context->connection_info.peer_used_cert_chain[1].buffer_size = 64;
+#else
+    spdm_context->local_context.is_requester = true;
+    spdm_context->connection_info.algorithm.base_asym_algo = g_libspdm_use_asym_algo;
+    if (!libspdm_read_responder_public_certificate_chain(g_libspdm_use_hash_algo,
+                                                         g_libspdm_use_asym_algo, &data,
+                                                         &data_size, &cert_hash,
+                                                         &cert_hash_size)) {
+        assert_true(false);
+    }
+    assert_true(libspdm_hash_all(g_libspdm_use_hash_algo, data, data_size,
+                                 spdm_context->connection_info.peer_used_cert_chain[1].buffer_hash));
+    spdm_context->connection_info.peer_used_cert_chain[1].buffer_hash_size =
+        (uint32_t)libspdm_get_hash_size(g_libspdm_use_hash_algo);
+    assert_true(libspdm_get_leaf_cert_public_key_from_cert_chain(
+                    g_libspdm_use_hash_algo, g_libspdm_use_asym_algo, data, data_size,
+                    &spdm_context->connection_info.peer_used_cert_chain[1].leaf_cert_public_key));
+    free(data);
+#endif /* LIBSPDM_RECORD_TRANSCRIPT_DATA_SUPPORT */
+
+    hash_size = sizeof(hash);
+    assert_true(libspdm_get_peer_used_cert_chain_hash(spdm_context, 1, hash, &hash_size));
+
+    libspdm_reset_context(spdm_context);
+    spdm_context->connection_info.algorithm.base_hash_algo = g_libspdm_use_hash_algo;
+    hash_size = sizeof(hash);
+    assert_false(libspdm_get_peer_used_cert_chain_hash(spdm_context, 1, hash, &hash_size));
+}
+
 int libspdm_common_context_data_test_main(void)
 {
     const struct CMUnitTest spdm_common_context_data_tests[] = {
@@ -5678,6 +5987,21 @@ int libspdm_common_context_data_test_main(void)
         cmocka_unit_test_setup(libspdm_test_reset_m1m2_get_certificate_13_case88,
                                libspdm_unit_test_reset_context),
         cmocka_unit_test_setup(libspdm_test_reset_m1m2_after_challenge_13_case89,
+                               libspdm_unit_test_reset_context),
+        /* public getters for the registered verifier and the used peer certificate chain */
+        cmocka_unit_test_setup(libspdm_test_get_verify_spdm_cert_chain_func_case91,
+                               libspdm_unit_test_reset_context),
+        cmocka_unit_test_setup(libspdm_test_get_peer_used_cert_chain_hash_case92,
+                               libspdm_unit_test_reset_context),
+        /* public authority check of a peer certificate chain */
+        cmocka_unit_test_setup(libspdm_test_verify_peer_cert_chain_authority_case93,
+                               libspdm_unit_test_reset_context),
+#if LIBSPDM_MEAS_COLLECTION_OPAQUE_SUPPORT
+        cmocka_unit_test_setup(libspdm_test_measurement_collection_opaque_case95,
+                               libspdm_unit_test_reset_context),
+#endif
+        /* reset_context clears the previous connection peer certificate chain hash */
+        cmocka_unit_test_setup(libspdm_test_reset_context_peer_cert_chain_hash_case95,
                                libspdm_unit_test_reset_context),
     };
 

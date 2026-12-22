@@ -67,6 +67,8 @@ set(X509_IGNORE_TIME ${X509_IGNORE_TIME} CACHE STRING "Choose if libspdm-provide
 set(DEVICE ${DEVICE} CACHE STRING "Choose the test device: sample tpm, and default is sample" FORCE)
 
 option(LIBSPDM_TPM_SUPPORT "Add TPM support in crypt_ext" OFF)
+set(LIBSPDM_MEAS_COLLECTION_OPAQUE_SUPPORT "AUTO" CACHE STRING
+    "Let measurement collection return MEASUREMENTS OpaqueData: AUTO, ON, OFF (AUTO enables with TPM support and MEAS_CAP)")
 
 if(NOT GCOV)
     set(GCOV "OFF")
@@ -274,6 +276,16 @@ if (LIBSPDM_TPM_SUPPORT)
     endif ()
     message(STATUS "crypt_ext tpm supported enabled")
     list(APPEND LIBSPDM_CONFIG_DEFINITIONS LIBSPDM_TPM_SUPPORT=1)
+endif()
+
+if(NOT LIBSPDM_MEAS_COLLECTION_OPAQUE_SUPPORT STREQUAL "AUTO")
+    if(LIBSPDM_MEAS_COLLECTION_OPAQUE_SUPPORT)
+        set(LIBSPDM_MEAS_COLLECTION_OPAQUE_VALUE 1)
+    else()
+        set(LIBSPDM_MEAS_COLLECTION_OPAQUE_VALUE 0)
+    endif()
+    list(APPEND LIBSPDM_CONFIG_DEFINITIONS
+         LIBSPDM_MEAS_COLLECTION_OPAQUE_SUPPORT=${LIBSPDM_MEAS_COLLECTION_OPAQUE_VALUE})
 endif()
 
 if (X509_IGNORE_CRITICAL STREQUAL "ON")
@@ -1055,6 +1067,14 @@ if ((BUILD_LINUX_SHARED_LIB STREQUAL "ON") AND (CMAKE_SYSTEM_NAME MATCHES "Linux
     string(REGEX MATCHALL "-DLIBSPDM_[A-Za-z0-9_]+(=[^ \t]+)?" LIBSPDM_CONFIG_FLAGS "${CMAKE_C_FLAGS}")
     if(CMAKE_BUILD_TYPE STREQUAL "Release")
         list(APPEND LIBSPDM_CONFIG_FLAGS -DLIBSPDM_DEBUG_ENABLE=0)
+    endif()
+    # Export the effective feature definitions used by the public headers.
+    if(LIBSPDM_TPM_SUPPORT)
+        list(APPEND LIBSPDM_CONFIG_FLAGS -DLIBSPDM_TPM_SUPPORT=1)
+    endif()
+    if(DEFINED LIBSPDM_MEAS_COLLECTION_OPAQUE_VALUE)
+        list(APPEND LIBSPDM_CONFIG_FLAGS
+             -DLIBSPDM_MEAS_COLLECTION_OPAQUE_SUPPORT=${LIBSPDM_MEAS_COLLECTION_OPAQUE_VALUE})
     endif()
     string(REPLACE ";" " " LIBSPDM_CONFIG_CFLAGS "${LIBSPDM_CONFIG_FLAGS}")
     configure_file(libspdm.pc.in lib/pkgconfig/libspdm.pc @ONLY)
