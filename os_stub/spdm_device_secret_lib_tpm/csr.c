@@ -121,35 +121,33 @@ bool libspdm_gen_csr_without_reset(uint32_t base_hash_algo, uint32_t base_asym_a
 
     csr_buffer_size = *csr_len;
 
-    void *cert;
-    const uint8_t *x509_ca_cert_der;
+    void *leaf_cert;
+    /* Historical name: this is the current slot 0 leaf, not a CA certificate.
+     * libspdm_gen_x509_csr() copies extensions from this certificate into the CSR. */
     void *x509_ca_cert;
-    size_t x509_ca_cert_len;
-    size_t cert_size;
+    size_t leaf_cert_size;
 
     context = NULL;
-    cert = NULL;
-    x509_ca_cert_der = NULL;
+    leaf_cert = NULL;
     x509_ca_cert = NULL;
     result = false;
+
+    /* Read the slot 0 leaf through the certificate reader. A TCG DevID NV index stores
+     * the leaf first and omits the Root CA, so the last certificate in NV is not the leaf.
+     * The reader rebuilds the chain in SPDM order (Root CA first, leaf last) and returns
+     * that leaf. Validate the leaf before opening the signing handle: a second open of the
+     * same TPM handle can invalidate an already loaded signing context. */
+    if (!libspdm_read_responder_certificate(base_asym_algo, &leaf_cert, &leaf_cert_size)) {
+        LIBSPDM_DEBUG((LIBSPDM_DEBUG_ERROR, "failed to read TPM responder leaf cert for CSR\n"));
+        goto cleanup;
+    }
 
     if (!libspdm_tpm_get_pvt_key_handle(LIBSPDM_TPM_HANDLE_RESPONDER_HANDLE_SLOT_0, &context)) {
         LIBSPDM_DEBUG((LIBSPDM_DEBUG_ERROR, "failed to load TPM responder key handle for CSR\n"));
         goto cleanup;
     }
 
-    if (!libspdm_tpm_read_nv(LIBSPDM_TPM_HANDLE_RESPONDER_CERTCHAIN_SLOT_0, &cert, &cert_size)) {
-        LIBSPDM_DEBUG((LIBSPDM_DEBUG_ERROR, "failed to read TPM responder cert chain for CSR\n"));
-        goto cleanup;
-    }
-
-    if (!libspdm_x509_get_cert_from_cert_chain(cert, cert_size, -1, &x509_ca_cert_der,
-                                               &x509_ca_cert_len)) {
-        LIBSPDM_DEBUG((LIBSPDM_DEBUG_ERROR, "failed to parse TPM responder cert chain for CSR\n"));
-        goto cleanup;
-    }
-
-    if (!libspdm_x509_construct_certificate(x509_ca_cert_der, x509_ca_cert_len,
+    if (!libspdm_x509_construct_certificate(leaf_cert, leaf_cert_size,
                                             (uint8_t **)&x509_ca_cert)) {
         LIBSPDM_DEBUG((LIBSPDM_DEBUG_ERROR, "failed to construct X509 responder leaf cert for CSR\n"));
         goto cleanup;
@@ -161,6 +159,7 @@ bool libspdm_gen_csr_without_reset(uint32_t base_hash_algo, uint32_t base_asym_a
 
     char * subject_name = "C=NL,O=PolarSSL,CN=PolarSSL Server 1";
 
+    /* base_cert is the current leaf; its extensions are copied into the CSR. */
     result = libspdm_gen_x509_csr(hash_nid, asym_nid, pqc_asym_nid,
                                   requester_info, requester_info_length, !is_device_cert_model,
                                   context, subject_name, csr_len, csr_pointer, x509_ca_cert);
@@ -175,10 +174,10 @@ bool libspdm_gen_csr_without_reset(uint32_t base_hash_algo, uint32_t base_asym_a
 
 cleanup:
     if (context != NULL) {
-        libspdm_asym_free(base_asym_algo, context);
+        libspdm_tpm_free_key_context(context);
     }
-    if (cert != NULL) {
-        free(cert);
+    if (leaf_cert != NULL) {
+        free(leaf_cert);
     }
     if (x509_ca_cert != NULL) {
         libspdm_x509_free(x509_ca_cert);

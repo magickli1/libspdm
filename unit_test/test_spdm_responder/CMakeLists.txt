@@ -2,6 +2,10 @@ cmake_minimum_required(VERSION 3.16)
 
 add_executable(test_spdm_responder)
 
+if(DEVICE STREQUAL "sample")
+    target_compile_definitions(test_spdm_responder PRIVATE LIBSPDM_TEST_SAMPLE_DEVICE=1)
+endif()
+
 target_include_directories(test_spdm_responder
     PRIVATE
         ${LIBSPDM_DIR}/unit_test/include

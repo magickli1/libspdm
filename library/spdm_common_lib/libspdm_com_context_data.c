@@ -2691,6 +2691,17 @@ void libspdm_register_verify_spdm_cert_chain_func(
     context->local_context.verify_peer_spdm_cert_chain = verify_spdm_cert_chain;
 }
 
+libspdm_verify_spdm_cert_chain_func libspdm_get_verify_spdm_cert_chain_func(void *spdm_context)
+{
+    libspdm_context_t *context;
+
+    context = spdm_context;
+    if (context == NULL) {
+        return NULL;
+    }
+    return context->local_context.verify_peer_spdm_cert_chain;
+}
+
 size_t libspdm_get_sizeof_required_scratch_buffer (void *spdm_context)
 {
     libspdm_context_t *context;
@@ -3111,9 +3122,12 @@ void libspdm_reset_context(void *spdm_context)
     for (slot_index = 0; slot_index < SPDM_MAX_SLOT_COUNT; slot_index++) {
         libspdm_free_peer_leaf_cert_public_key(context, slot_index);
     }
+#endif
+    /* Clear the peer certificate chain slots of the previous connection. This applies
+     * whether or not transcripts are recorded, so a later connection cannot read the
+     * previous chain hash after BaseHashAlgo is negotiated again. */
     libspdm_zero_mem(context->connection_info.peer_used_cert_chain,
                      sizeof(context->connection_info.peer_used_cert_chain));
-#endif
 
     context->connection_info.connection_state = LIBSPDM_CONNECTION_STATE_NOT_STARTED;
     libspdm_zero_mem(&context->connection_info.version, sizeof(spdm_version_number_t));
@@ -3181,6 +3195,12 @@ void libspdm_deinit_context(void *spdm_context)
 #endif
 
     context = spdm_context;
+
+#if defined(LIBSPDM_TPM_SUPPORT) && LIBSPDM_TPM_SUPPORT && \
+    LIBSPDM_ENABLE_CAPABILITY_GET_KEY_PAIR_INFO_CAP
+    libspdm_zero_mem(context->local_context.local_key_pair_state,
+                     sizeof(context->local_context.local_key_pair_state));
+#endif
 
 #if !(LIBSPDM_RECORD_TRANSCRIPT_DATA_SUPPORT)
     for (slot_index = 0; slot_index < SPDM_MAX_SLOT_COUNT; slot_index++) {
@@ -3320,3 +3340,58 @@ void libspdm_register_event_callback(void *context,
     spdm_context->process_event = process_event_func;
 }
 #endif /* LIBSPDM_EVENT_RECIPIENT_SUPPORT */
+
+#if LIBSPDM_MEAS_COLLECTION_OPAQUE_SUPPORT
+void *libspdm_get_measurement_collection_opaque_buffer(void *spdm_context,
+                                                       size_t measurement_record_size,
+                                                       size_t *capacity)
+{
+    libspdm_context_t *context;
+    libspdm_measurement_opaque_output_t *output;
+
+    context = spdm_context;
+    if (capacity != NULL) {
+        *capacity = 0;
+    }
+    if ((context == NULL) || (capacity == NULL) || (context->measurement_opaque_output == NULL)) {
+        return NULL;
+    }
+    output = context->measurement_opaque_output;
+    if ((output->buffer == NULL) ||
+        (measurement_record_size > SPDM_MAX_MEASUREMENT_RECORD_LENGTH) ||
+        (measurement_record_size >= output->capacity) ||
+        (output->reserved && (output->measurement_record_size != measurement_record_size))) {
+        return NULL;
+    }
+    output->measurement_record_size = measurement_record_size;
+    output->reserved = true;
+    *capacity = output->capacity - measurement_record_size;
+    if (*capacity > SPDM_MAX_OPAQUE_DATA_SIZE) {
+        *capacity = SPDM_MAX_OPAQUE_DATA_SIZE;
+    }
+    return output->buffer + measurement_record_size;
+}
+
+libspdm_return_t libspdm_set_measurement_collection_opaque_size(void *spdm_context, size_t size)
+{
+    libspdm_context_t *context;
+    libspdm_measurement_opaque_output_t *output;
+
+    context = spdm_context;
+    if ((context == NULL) || (context->measurement_opaque_output == NULL)) {
+        return LIBSPDM_STATUS_INVALID_STATE_LOCAL;
+    }
+    output = context->measurement_opaque_output;
+    if (size != 0) {
+        if (!output->reserved) {
+            return LIBSPDM_STATUS_INVALID_STATE_LOCAL;
+        }
+        if ((size > SPDM_MAX_OPAQUE_DATA_SIZE) ||
+            (size > output->capacity - output->measurement_record_size)) {
+            return LIBSPDM_STATUS_BUFFER_TOO_SMALL;
+        }
+    }
+    output->size = size;
+    return LIBSPDM_STATUS_SUCCESS;
+}
+#endif /* LIBSPDM_MEAS_COLLECTION_OPAQUE_SUPPORT */

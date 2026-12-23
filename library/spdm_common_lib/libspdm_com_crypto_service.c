@@ -70,6 +70,53 @@ void libspdm_get_peer_cert_chain_data(void *spdm_context,
 }
 #endif /* LIBSPDM_RECORD_TRANSCRIPT_DATA_SUPPORT */
 
+bool libspdm_get_peer_used_cert_chain_hash(void *spdm_context, uint8_t slot_id,
+                                           void *hash, size_t *hash_size)
+{
+    libspdm_context_t *context;
+    size_t used_hash_size;
+
+    context = spdm_context;
+    if ((context == NULL) || (slot_id >= SPDM_MAX_SLOT_COUNT) || (hash == NULL) ||
+        (hash_size == NULL)) {
+        return false;
+    }
+#if LIBSPDM_RECORD_TRANSCRIPT_DATA_SUPPORT
+    used_hash_size = libspdm_get_hash_size(context->connection_info.algorithm.base_hash_algo);
+    if ((context->connection_info.peer_used_cert_chain[slot_id].buffer_size == 0) ||
+        (used_hash_size == 0)) {
+        return false;
+    }
+#else
+    /* The hash is stored before the leaf public key is extracted: a chain whose key extraction
+     * failed has a hash but no verification key. */
+    used_hash_size = context->connection_info.peer_used_cert_chain[slot_id].buffer_hash_size;
+    if ((used_hash_size == 0) ||
+        (context->connection_info.peer_used_cert_chain[slot_id].leaf_cert_public_key == NULL)) {
+        return false;
+    }
+#endif /* LIBSPDM_RECORD_TRANSCRIPT_DATA_SUPPORT */
+
+    if (*hash_size < used_hash_size) {
+        *hash_size = used_hash_size;
+        return false;
+    }
+#if LIBSPDM_RECORD_TRANSCRIPT_DATA_SUPPORT
+    if (!libspdm_hash_all(context->connection_info.algorithm.base_hash_algo,
+                          context->connection_info.peer_used_cert_chain[slot_id].buffer,
+                          context->connection_info.peer_used_cert_chain[slot_id].buffer_size,
+                          hash)) {
+        return false;
+    }
+#else
+    libspdm_copy_mem(hash, *hash_size,
+                     context->connection_info.peer_used_cert_chain[slot_id].buffer_hash,
+                     used_hash_size);
+#endif /* LIBSPDM_RECORD_TRANSCRIPT_DATA_SUPPORT */
+    *hash_size = used_hash_size;
+    return true;
+}
+
 void libspdm_get_local_cert_chain_buffer(void *spdm_context,
                                          uint8_t slot_id,
                                          const void **cert_chain_buffer,
@@ -790,8 +837,10 @@ bool libspdm_verify_peer_cert_chain_buffer_authority(libspdm_context_t *spdm_con
             return false;
         }
         if (libspdm_is_root_certificate(received_root_cert, received_root_cert_size)) {
+            /* Compare only equal-length encoded root certificates. */
             if ((root_cert != NULL) &&
-                !libspdm_consttime_is_mem_equal(received_root_cert, root_cert, root_cert_size)) {
+                ((received_root_cert_size != root_cert_size) ||
+                 !libspdm_consttime_is_mem_equal(received_root_cert, root_cert, root_cert_size))) {
                 LIBSPDM_DEBUG((LIBSPDM_DEBUG_ERROR,
                                "!!! verify_peer_cert_chain_buffer - "
                                "FAIL (root cert mismatch) !!!\n"));
@@ -821,6 +870,30 @@ bool libspdm_verify_peer_cert_chain_buffer_authority(libspdm_context_t *spdm_con
     LIBSPDM_DEBUG((LIBSPDM_DEBUG_INFO, "!!! verify_peer_cert_chain_buffer - PASS !!!\n"));
 
     return true;
+}
+
+bool libspdm_verify_peer_cert_chain_authority(void *spdm_context,
+                                              const void *cert_chain_buffer,
+                                              size_t cert_chain_buffer_size,
+                                              const void **trust_anchor,
+                                              size_t *trust_anchor_size)
+{
+    libspdm_context_t *context;
+    size_t hash_size;
+
+    context = spdm_context;
+    if ((context == NULL) || (cert_chain_buffer == NULL)) {
+        return false;
+    }
+    /* The internal check reads the root hash after the spdm_cert_chain_t header and the
+     * certificates after it; its libspdm callers validate the buffer first, so check here. */
+    hash_size = libspdm_get_hash_size(context->connection_info.algorithm.base_hash_algo);
+    if ((hash_size == 0) || (cert_chain_buffer_size <= sizeof(spdm_cert_chain_t) + hash_size)) {
+        return false;
+    }
+    return libspdm_verify_peer_cert_chain_buffer_authority(context, cert_chain_buffer,
+                                                           cert_chain_buffer_size, trust_anchor,
+                                                           trust_anchor_size);
 }
 #endif
 

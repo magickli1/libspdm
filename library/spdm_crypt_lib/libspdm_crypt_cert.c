@@ -67,6 +67,9 @@ uint32_t libspdm_get_cert_chain_length(
 #define KEY_ENCRY_ALGO_RSA4096_FLAG_OTHER {0x02, 0x82, 0x02, 0x00}
 #endif
 
+/* DER of the id-RSASSA-PSS OID 1.2.840.113549.1.1.10. */
+#define OID_RSASSA_PSS {0x06, 0x09, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0A}
+
 /**
  * https://oidref.com/1.2.840.10045.3.1.7
  * ECC256 curve OID: 1.2.840.10045.3.1.7
@@ -920,10 +923,21 @@ static bool libspdm_get_public_key_oid(
         case SPDM_ALGORITHMS_BASE_ASYM_ALGO_TPM_ALG_RSASSA_3072:
         case SPDM_ALGORITHMS_BASE_ASYM_ALGO_TPM_ALG_RSAPSS_3072:
         case SPDM_ALGORITHMS_BASE_ASYM_ALGO_TPM_ALG_RSASSA_4096:
-        case SPDM_ALGORITHMS_BASE_ASYM_ALGO_TPM_ALG_RSAPSS_4096:
+        case SPDM_ALGORITHMS_BASE_ASYM_ALGO_TPM_ALG_RSAPSS_4096: {
+            const uint8_t rsassa_pss_oid[] = OID_RSASSA_PSS;
+
             ret = libspdm_asn1_get_tag(&ptr, end, &obj_len,
                                        LIBSPDM_CRYPTO_ASN1_SEQUENCE | LIBSPDM_CRYPTO_ASN1_CONSTRUCTED);
             if (!ret) {
+                return false;
+            }
+
+            /* An id-RSASSA-PSS key cannot verify RSASSA-PKCS1-v1_5 signatures. */
+            if (((base_asym_algo == SPDM_ALGORITHMS_BASE_ASYM_ALGO_TPM_ALG_RSASSA_2048) ||
+                 (base_asym_algo == SPDM_ALGORITHMS_BASE_ASYM_ALGO_TPM_ALG_RSASSA_3072) ||
+                 (base_asym_algo == SPDM_ALGORITHMS_BASE_ASYM_ALGO_TPM_ALG_RSASSA_4096)) &&
+                (obj_len >= sizeof(rsassa_pss_oid)) &&
+                libspdm_consttime_is_mem_equal(ptr, rsassa_pss_oid, sizeof(rsassa_pss_oid))) {
                 return false;
             }
 
@@ -942,6 +956,7 @@ static bool libspdm_get_public_key_oid(
             }
             libspdm_copy_mem(oid, oid_size, ptr, oid_size);
             break;
+        }
         case SPDM_ALGORITHMS_BASE_ASYM_ALGO_TPM_ALG_ECDSA_ECC_NIST_P256:
         case SPDM_ALGORITHMS_BASE_ASYM_ALGO_TPM_ALG_ECDSA_ECC_NIST_P384:
         case SPDM_ALGORITHMS_BASE_ASYM_ALGO_TPM_ALG_ECDSA_ECC_NIST_P521:

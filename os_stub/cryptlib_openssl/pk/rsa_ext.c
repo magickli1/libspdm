@@ -27,6 +27,26 @@
 
 #if (LIBSPDM_RSA_SSA_SUPPORT) || (LIBSPDM_RSA_PSS_SUPPORT)
 
+/* The RSA signature length is the modulus size derived from EVP_PKEY_get_bits().
+ * EVP_PKEY_size() may report a larger provider-specific output capacity. */
+static bool libspdm_rsa_check_signature_buffer(const EVP_PKEY *key, const uint8_t *signature,
+                                               size_t *sig_size)
+{
+    int bits;
+    size_t required;
+
+    bits = EVP_PKEY_get_bits(key);
+    if (bits <= 0) {
+        return false;
+    }
+    required = ((size_t)bits + 7) / 8;
+    if ((signature == NULL) || (*sig_size < required)) {
+        *sig_size = required;
+        return false;
+    }
+    return true;
+}
+
 /**
  * Helper function to perform RSA signature with specified padding.
  *
@@ -76,17 +96,26 @@ static bool libspdm_rsa_sign_with_padding(libspdm_key_context *ctx, const EVP_MD
         return false;
     }
 
-    /* For PSS padding, set additional parameters */
+    /* For PSS padding, set additional parameters. */
     if (padding == RSA_PKCS1_PSS_PADDING) {
+        const OSSL_PARAM *settable_params;
+
         rc = EVP_PKEY_CTX_set_signature_md(pctx, evp_md);
         if (rc != 1) {
             EVP_PKEY_CTX_free(pctx);
             return false;
         }
-        rc = EVP_PKEY_CTX_set_rsa_mgf1_md(pctx, evp_md);
-        if (rc != 1) {
-            EVP_PKEY_CTX_free(pctx);
-            return false;
+        /* Some providers derive MGF1 from the signing digest and do not
+         * expose an independent MGF1 parameter. Legacy implementations use
+         * the explicit control. */
+        settable_params = EVP_PKEY_CTX_settable_params(pctx);
+        if ((settable_params == NULL) ||
+            (OSSL_PARAM_locate_const(settable_params, OSSL_SIGNATURE_PARAM_MGF1_DIGEST) != NULL)) {
+            rc = EVP_PKEY_CTX_set_rsa_mgf1_md(pctx, evp_md);
+            if (rc != 1) {
+                EVP_PKEY_CTX_free(pctx);
+                return false;
+            }
         }
         rc = EVP_PKEY_CTX_set_rsa_pss_saltlen(pctx, salt_len);
         if (rc != 1) {
@@ -406,13 +435,8 @@ bool libspdm_rsa_pkcs1_sign_with_nid(void *rsa_context, size_t hash_nid,
         return false;
     }
 
-    /* Determine required signature size to match legacy behavior */
-    {
-        size_t need = (size_t)EVP_PKEY_size(ctx->evp_pkey);
-        if ((signature == NULL) || (*sig_size < need)) {
-            *sig_size = need;
-            return false;
-        }
+    if (!libspdm_rsa_check_signature_buffer(ctx->evp_pkey, signature, sig_size)) {
+        return false;
     }
 
     switch (hash_nid) {
@@ -556,13 +580,8 @@ bool libspdm_rsa_pss_sign(void *rsa_context, size_t hash_nid,
         return false;
     }
 
-    /* Determine required signature size to match legacy behavior */
-    {
-        size_t need = (size_t)EVP_PKEY_size(ctx->evp_pkey);
-        if ((signature == NULL) || (*sig_size < need)) {
-            *sig_size = need;
-            return false;
-        }
+    if (!libspdm_rsa_check_signature_buffer(ctx->evp_pkey, signature, sig_size)) {
+        return false;
     }
 
     switch (hash_nid) {
@@ -693,13 +712,8 @@ static bool libspdm_rsa_pss_sign_digest_fips(void *rsa_context, size_t hash_nid,
         return false;
     }
 
-    /* Determine required signature size to match legacy behavior */
-    {
-        size_t need = (size_t)EVP_PKEY_size(ctx->evp_pkey);
-        if ((signature == NULL) || (*sig_size < need)) {
-            *sig_size = need;
-            return false;
-        }
+    if (!libspdm_rsa_check_signature_buffer(ctx->evp_pkey, signature, sig_size)) {
+        return false;
     }
 
     switch (hash_nid) {

@@ -5,12 +5,16 @@
  **/
 
 #include <openssl/err.h>
+#include <limits.h>
+#include <string.h>
 #include <tss2/tss2_common.h>
 #include <tss2/tss2_esys.h>
 #include <tss2/tss2_tctildr.h>
 
 #include <openssl/provider.h>
 #include <openssl/store.h>
+#include <openssl/x509.h>
+#include <openssl/x509v3.h> /* X509_check_ca / X509_check_issued */
 #include <tss2/tss2_tcti.h>
 #include <tss2/tss2_rc.h>
 #include <tss2/tss2_tpm2_types.h>
@@ -20,6 +24,9 @@
 #include "industry_standard/spdm.h"
 #include "industry_standard/spdm_secured_message.h"
 
+#include <openssl/evp.h>
+#include <openssl/bn.h>
+#include <openssl/core_names.h>
 #include "../key_context.h"
 
 bool g_tpm_device_initialized = false;
@@ -60,6 +67,27 @@ bool libspdm_tpm_device_init()
     return true;
 }
 
+/* Public part of a (TPM-backed) key as a software key: SubjectPublicKeyInfo round trip. */
+static EVP_PKEY *tpm_public_part(EVP_PKEY *pkey)
+{
+    unsigned char *der = NULL;
+    const unsigned char *ptr;
+    EVP_PKEY *public_key = NULL;
+    int der_size;
+
+    if (pkey == NULL) {
+        return NULL;
+    }
+    der_size = i2d_PUBKEY(pkey, &der);
+    if (der_size <= 0) {
+        return NULL;
+    }
+    ptr = der;
+    public_key = d2i_PUBKEY(NULL, &ptr, der_size);
+    OPENSSL_free(der);
+    return public_key;
+}
+
 static bool get_keyinfo(const char *handle, void **context, int keyinfo_type)
 {
     OSSL_STORE_CTX *store_ctx = NULL;
@@ -91,6 +119,14 @@ static bool get_keyinfo(const char *handle, void **context, int keyinfo_type)
                 *context = OSSL_STORE_INFO_get1_CERT(info);
                 break;
             }
+            OSSL_STORE_INFO_free(info);
+            break;
+        }
+        /* The tpm2 provider returns a TPM key handle as PKEY only. For a public key, export
+         * its public part, so the result is a plain software public key. */
+        if ((keyinfo_type == OSSL_STORE_INFO_PUBKEY) &&
+            (OSSL_STORE_INFO_get_type(info) == OSSL_STORE_INFO_PKEY)) {
+            *context = tpm_public_part(OSSL_STORE_INFO_get0_PKEY(info));
             OSSL_STORE_INFO_free(info);
             break;
         }
@@ -145,6 +181,302 @@ bool libspdm_tpm_get_pub_key_handle(const void *handle, void **context)
         return false;
     }
     return true;
+}
+
+void libspdm_tpm_free_key_context(void *context)
+{
+    libspdm_key_context *key_context;
+
+    if (context == NULL) {
+        return;
+    }
+    key_context = context;
+    EVP_PKEY_free(key_context->evp_pkey);
+    free(key_context);
+}
+
+bool libspdm_tpm_get_key_info(const void *handle, uint32_t *asym_algo,
+                              void *public_key_info, size_t *public_key_info_size)
+{
+    libspdm_key_context *context;
+    EVP_PKEY *key;
+    X509_PUBKEY *spki;
+    X509_ALGOR *algorithm;
+    unsigned char *output;
+    char group[32];
+    int size;
+    bool result;
+
+    if ((handle == NULL) || (asym_algo == NULL) || (public_key_info_size == NULL)) {
+        return false;
+    }
+    if (!libspdm_tpm_device_init() ||
+        !libspdm_tpm_get_pub_key_handle(handle, (void **)&context)) {
+        return false;
+    }
+    key = context->evp_pkey;
+    spki = NULL;
+    result = false;
+    *asym_algo = 0;
+    if (EVP_PKEY_get_base_id(key) == EVP_PKEY_EC) {
+        if (EVP_PKEY_get_group_name(key, group, sizeof(group), NULL) != 1) {
+            goto done;
+        }
+        if (strcmp(group, "prime256v1") == 0) {
+            *asym_algo = SPDM_KEY_PAIR_ASYM_ALGO_CAP_ECC256;
+        } else if (strcmp(group, "secp384r1") == 0) {
+            *asym_algo = SPDM_KEY_PAIR_ASYM_ALGO_CAP_ECC384;
+        } else if (strcmp(group, "secp521r1") == 0) {
+            *asym_algo = SPDM_KEY_PAIR_ASYM_ALGO_CAP_ECC521;
+        } else {
+            goto done;
+        }
+    } else if ((EVP_PKEY_get_base_id(key) == EVP_PKEY_RSA) ||
+               (EVP_PKEY_id(key) == EVP_PKEY_RSA_PSS)) {
+        switch (EVP_PKEY_get_bits(key)) {
+        case 2048:
+            *asym_algo = SPDM_KEY_PAIR_ASYM_ALGO_CAP_RSA2048;
+            break;
+        case 3072:
+            *asym_algo = SPDM_KEY_PAIR_ASYM_ALGO_CAP_RSA3072;
+            break;
+        case 4096:
+            *asym_algo = SPDM_KEY_PAIR_ASYM_ALGO_CAP_RSA4096;
+            break;
+        default:
+            goto done;
+        }
+    } else {
+        goto done;
+    }
+    if ((X509_PUBKEY_set(&spki, key) != 1) ||
+        (X509_PUBKEY_get0_param(NULL, NULL, NULL, &algorithm, spki) != 1)) {
+        goto done;
+    }
+    size = i2d_X509_ALGOR(algorithm, NULL);
+    if (size <= 0) {
+        goto done;
+    }
+    if ((public_key_info == NULL) || (*public_key_info_size < (size_t)size)) {
+        *public_key_info_size = (size_t)size;
+        goto done;
+    }
+    output = public_key_info;
+    result = i2d_X509_ALGOR(algorithm, &output) == size;
+    *public_key_info_size = (size_t)size;
+done:
+    X509_PUBKEY_free(spki);
+    libspdm_tpm_free_key_context(context);
+    return result;
+}
+
+bool libspdm_tpm_get_issuer_bound_common_name(const uint8_t *cert, size_t cert_size,
+                                              const uint8_t *issuer, size_t issuer_size,
+                                              char *common_name, size_t *common_name_size)
+{
+    const unsigned char *ptr;
+    X509 *leaf;
+    X509 *ca;
+    EVP_PKEY *ca_key;
+    X509_NAME *subject;
+    X509_NAME_ENTRY *entry;
+    unsigned char *utf8;
+    int cn_index;
+    int length;
+    bool result;
+
+    if ((cert == NULL) || (cert_size == 0) || (cert_size > LONG_MAX) ||
+        (issuer == NULL) || (issuer_size == 0) || (issuer_size > LONG_MAX) ||
+        (common_name == NULL) || (common_name_size == NULL)) {
+        return false;
+    }
+    result = false;
+    ca_key = NULL;
+    utf8 = NULL;
+    ptr = cert;
+    leaf = d2i_X509(NULL, &ptr, (long)cert_size);
+    if ((leaf == NULL) || (ptr != cert + cert_size)) {
+        X509_free(leaf);
+        return false;
+    }
+    ptr = issuer;
+    ca = d2i_X509(NULL, &ptr, (long)issuer_size);
+    if ((ca == NULL) || (ptr != issuer + issuer_size) || (X509_check_ca(ca) <= 0) ||
+        (X509_cmp(leaf, ca) == 0) || (X509_check_issued(ca, leaf) != X509_V_OK)) {
+        goto done;
+    }
+    ca_key = X509_get_pubkey(ca);
+    if ((ca_key == NULL) || (X509_verify(leaf, ca_key) != 1)) {
+        goto done;
+    }
+    subject = X509_get_subject_name(leaf);
+    if (subject == NULL) {
+        goto done;
+    }
+    cn_index = X509_NAME_get_index_by_NID(subject, NID_commonName, -1);
+    if ((cn_index < 0) || (X509_NAME_get_index_by_NID(subject, NID_commonName, cn_index) >= 0)) {
+        goto done;
+    }
+    entry = X509_NAME_get_entry(subject, cn_index);
+    length = ASN1_STRING_to_UTF8(&utf8, X509_NAME_ENTRY_get_data(entry));
+    if ((length <= 0) || ((size_t)length >= *common_name_size) ||
+        (memchr(utf8, '\0', (size_t)length) != NULL)) {
+        goto done;
+    }
+    libspdm_copy_mem(common_name, *common_name_size, utf8, (size_t)length);
+    common_name[length] = '\0';
+    *common_name_size = (size_t)length;
+    result = true;
+done:
+    OPENSSL_free(utf8);
+    EVP_PKEY_free(ca_key);
+    X509_free(ca);
+    X509_free(leaf);
+    return result;
+}
+
+bool libspdm_tpm_get_public_key_from_cert(const uint8_t *cert, size_t cert_size,
+                                          uint32_t *asym_algo, void **context)
+{
+    X509 *certificate;
+    EVP_PKEY *key;
+    const unsigned char *ptr;
+#if LIBSPDM_ECDSA_SUPPORT
+    char group[32];
+#endif
+
+    if ((cert == NULL) || (cert_size == 0) || (cert_size > LONG_MAX) ||
+        (asym_algo == NULL) || (context == NULL)) {
+        return false;
+    }
+    *context = NULL;
+    *asym_algo = 0;
+    ptr = cert;
+    certificate = d2i_X509(NULL, &ptr, (long)cert_size);
+    if ((certificate == NULL) || (ptr != cert + cert_size)) {
+        X509_free(certificate);
+        return false;
+    }
+    key = X509_get_pubkey(certificate);
+    X509_free(certificate);
+    if (key == NULL) {
+        return false;
+    }
+    switch (EVP_PKEY_get_base_id(key)) {
+#if LIBSPDM_ECDSA_SUPPORT
+    case EVP_PKEY_EC:
+        if (EVP_PKEY_get_group_name(key, group, sizeof(group), NULL) == 1) {
+            if (LIBSPDM_ECDSA_P256_SUPPORT && (strcmp(group, "prime256v1") == 0)) {
+                *asym_algo = SPDM_ALGORITHMS_BASE_ASYM_ALGO_TPM_ALG_ECDSA_ECC_NIST_P256;
+            } else if (LIBSPDM_ECDSA_P384_SUPPORT && (strcmp(group, "secp384r1") == 0)) {
+                *asym_algo = SPDM_ALGORITHMS_BASE_ASYM_ALGO_TPM_ALG_ECDSA_ECC_NIST_P384;
+            } else if (LIBSPDM_ECDSA_P521_SUPPORT && (strcmp(group, "secp521r1") == 0)) {
+                *asym_algo = SPDM_ALGORITHMS_BASE_ASYM_ALGO_TPM_ALG_ECDSA_ECC_NIST_P521;
+            }
+        }
+        break;
+#endif
+#if (LIBSPDM_RSA_SSA_SUPPORT) || (LIBSPDM_RSA_PSS_SUPPORT)
+    case EVP_PKEY_RSA:
+    case EVP_PKEY_RSA_PSS:
+        /* An id-RSASSA-PSS key can verify only RSA-PSS signatures. */
+        if ((EVP_PKEY_get_bits(key) == 2048) &&
+            (LIBSPDM_RSA_SSA_2048_SUPPORT || LIBSPDM_RSA_PSS_2048_SUPPORT)) {
+            if (EVP_PKEY_id(key) == EVP_PKEY_RSA_PSS) {
+                if (LIBSPDM_RSA_PSS_2048_SUPPORT) {
+                    *asym_algo = SPDM_ALGORITHMS_BASE_ASYM_ALGO_TPM_ALG_RSAPSS_2048;
+                }
+            } else if (LIBSPDM_RSA_SSA_2048_SUPPORT) {
+                *asym_algo = SPDM_ALGORITHMS_BASE_ASYM_ALGO_TPM_ALG_RSASSA_2048;
+            } else {
+                *asym_algo = SPDM_ALGORITHMS_BASE_ASYM_ALGO_TPM_ALG_RSAPSS_2048;
+            }
+        } else if ((EVP_PKEY_get_bits(key) == 3072) &&
+                   (LIBSPDM_RSA_SSA_3072_SUPPORT || LIBSPDM_RSA_PSS_3072_SUPPORT)) {
+            if (EVP_PKEY_id(key) == EVP_PKEY_RSA_PSS) {
+                if (LIBSPDM_RSA_PSS_3072_SUPPORT) {
+                    *asym_algo = SPDM_ALGORITHMS_BASE_ASYM_ALGO_TPM_ALG_RSAPSS_3072;
+                }
+            } else if (LIBSPDM_RSA_SSA_3072_SUPPORT) {
+                *asym_algo = SPDM_ALGORITHMS_BASE_ASYM_ALGO_TPM_ALG_RSASSA_3072;
+            } else {
+                *asym_algo = SPDM_ALGORITHMS_BASE_ASYM_ALGO_TPM_ALG_RSAPSS_3072;
+            }
+        } else if ((EVP_PKEY_get_bits(key) == 4096) &&
+                   (LIBSPDM_RSA_SSA_4096_SUPPORT || LIBSPDM_RSA_PSS_4096_SUPPORT)) {
+            if (EVP_PKEY_id(key) == EVP_PKEY_RSA_PSS) {
+                if (LIBSPDM_RSA_PSS_4096_SUPPORT) {
+                    *asym_algo = SPDM_ALGORITHMS_BASE_ASYM_ALGO_TPM_ALG_RSAPSS_4096;
+                }
+            } else if (LIBSPDM_RSA_SSA_4096_SUPPORT) {
+                *asym_algo = SPDM_ALGORITHMS_BASE_ASYM_ALGO_TPM_ALG_RSASSA_4096;
+            } else {
+                *asym_algo = SPDM_ALGORITHMS_BASE_ASYM_ALGO_TPM_ALG_RSAPSS_4096;
+            }
+        }
+        break;
+#endif
+    default:
+        break;
+    }
+    if (*asym_algo != 0) {
+        *context = create_key_context(key);
+    }
+    if (*context == NULL) {
+        EVP_PKEY_free(key);
+        return false;
+    }
+    return true;
+}
+
+static bool tpm_pkey_is_rsa(const EVP_PKEY *pkey)
+{
+    return (pkey != NULL) &&
+           ((EVP_PKEY_get_base_id(pkey) == EVP_PKEY_RSA) ||
+            (EVP_PKEY_id(pkey) == EVP_PKEY_RSA_PSS));
+}
+
+/* EVP_PKEY_eq() treats RSA and RSA-PSS as different types even when n and e match. */
+static bool tpm_rsa_public_components_equal(const EVP_PKEY *key1, const EVP_PKEY *key2)
+{
+    BIGNUM *n1;
+    BIGNUM *e1;
+    BIGNUM *n2;
+    BIGNUM *e2;
+    bool equal;
+
+    n1 = NULL;
+    e1 = NULL;
+    n2 = NULL;
+    e2 = NULL;
+    equal = tpm_pkey_is_rsa(key1) && tpm_pkey_is_rsa(key2) &&
+            EVP_PKEY_get_bn_param(key1, OSSL_PKEY_PARAM_RSA_N, &n1) &&
+            EVP_PKEY_get_bn_param(key1, OSSL_PKEY_PARAM_RSA_E, &e1) &&
+            EVP_PKEY_get_bn_param(key2, OSSL_PKEY_PARAM_RSA_N, &n2) &&
+            EVP_PKEY_get_bn_param(key2, OSSL_PKEY_PARAM_RSA_E, &e2) &&
+            (BN_cmp(n1, n2) == 0) && (BN_cmp(e1, e2) == 0);
+    BN_free(n1);
+    BN_free(e1);
+    BN_free(n2);
+    BN_free(e2);
+    return equal;
+}
+
+bool libspdm_tpm_public_keys_equal(const void *key1, const void *key2)
+{
+    const libspdm_key_context *context1;
+    const libspdm_key_context *context2;
+
+    context1 = key1;
+    context2 = key2;
+    if ((context1 == NULL) || (context2 == NULL) ||
+        (context1->evp_pkey == NULL) || (context2->evp_pkey == NULL)) {
+        return false;
+    }
+    if (EVP_PKEY_eq(context1->evp_pkey, context2->evp_pkey) == 1) {
+        return true;
+    }
+    return tpm_rsa_public_components_equal(context1->evp_pkey, context2->evp_pkey);
 }
 
 bool libspdm_tpm_read_pcr(uint32_t hash_algo, uint32_t index, void *buffer, size_t *size)
@@ -498,8 +830,10 @@ bool libspdm_tpm_quote(
 
     memset(&qual_data, 0, sizeof(qual_data));
     if (nonce != NULL && nonce_size > 0) {
-        qual_data.size = (UINT16)(nonce_size > sizeof(qual_data.buffer) ?
-                                  sizeof(qual_data.buffer) : nonce_size);
+        if (nonce_size > sizeof(qual_data.buffer)) {
+            goto out;
+        }
+        qual_data.size = (UINT16)nonce_size;
         memcpy(qual_data.buffer, nonce, qual_data.size);
     }
 
@@ -584,6 +918,136 @@ out:
     return (rc == TSS2_RC_SUCCESS);
 }
 
+/* Prefer the tools TCTI, then the OpenSSL provider TCTI used for TPM signing. */
+static const char *tpm_tcti_config(void)
+{
+    const char *tcti;
+
+    tcti = getenv("TPM2TOOLS_TCTI");
+    if ((tcti != NULL) && (tcti[0] != '\0')) {
+        return tcti;
+    }
+    tcti = getenv("TPM2OPENSSL_TCTI");
+    if ((tcti != NULL) && (tcti[0] != '\0')) {
+        return tcti;
+    }
+    return NULL;
+}
+
+static bool tpm_read_key_public(const void *key_handle_str, TPMT_PUBLIC *key_public)
+{
+    TSS2_TCTI_CONTEXT *tcti = NULL;
+    ESYS_CONTEXT *esys = NULL;
+    ESYS_TR key_tr = ESYS_TR_NONE;
+    TPM2B_PUBLIC *public_area = NULL;
+    uint32_t key_handle;
+    bool result = false;
+
+    key_handle = parse_tpm_key_handle(key_handle_str);
+    if (key_handle == 0) {
+        return false;
+    }
+    if ((Tss2_TctiLdr_Initialize(tpm_tcti_config(), &tcti) != TSS2_RC_SUCCESS) ||
+        (Esys_Initialize(&esys, tcti, NULL) != TSS2_RC_SUCCESS) ||
+        (Esys_TR_FromTPMPublic(esys, key_handle, ESYS_TR_NONE, ESYS_TR_NONE, ESYS_TR_NONE,
+                               &key_tr) != TSS2_RC_SUCCESS) ||
+        (Esys_ReadPublic(esys, key_tr, ESYS_TR_NONE, ESYS_TR_NONE, ESYS_TR_NONE,
+                         &public_area, NULL, NULL) != TSS2_RC_SUCCESS)) {
+        goto out;
+    }
+    *key_public = public_area->publicArea;
+    result = true;
+
+out:
+    Esys_Free(public_area);
+    if (key_tr != ESYS_TR_NONE) {
+        Esys_TR_Close(esys, &key_tr);
+    }
+    if (esys != NULL) {
+        Esys_Finalize(&esys);
+    }
+    if (tcti != NULL) {
+        Tss2_TctiLdr_Finalize(&tcti);
+    }
+    return result;
+}
+
+bool libspdm_tpm_is_restricted_signing_key(const void *key_handle_str)
+{
+    const TPMA_OBJECT required = TPMA_OBJECT_RESTRICTED | TPMA_OBJECT_SIGN_ENCRYPT |
+                                 TPMA_OBJECT_FIXEDTPM;
+    TPMT_PUBLIC key_public;
+
+    return tpm_read_key_public(key_handle_str, &key_public) &&
+           ((key_public.objectAttributes & required) == required) &&
+           ((key_public.objectAttributes & TPMA_OBJECT_DECRYPT) == 0);
+}
+
+static uint32_t map_tpm_hash_to_base_hash(TPMI_ALG_HASH tpm_hash);
+
+bool libspdm_tpm_get_signing_key_algorithms(const void *key_handle_str,
+                                            uint32_t *base_asym_algos, uint32_t *base_hash_algos)
+{
+    const uint32_t ecdsa = SPDM_ALGORITHMS_BASE_ASYM_ALGO_TPM_ALG_ECDSA_ECC_NIST_P256 |
+                           SPDM_ALGORITHMS_BASE_ASYM_ALGO_TPM_ALG_ECDSA_ECC_NIST_P384 |
+                           SPDM_ALGORITHMS_BASE_ASYM_ALGO_TPM_ALG_ECDSA_ECC_NIST_P521;
+    TPMT_PUBLIC key_public;
+    TPMI_ALG_HASH hash = TPM2_ALG_NULL;
+
+    if ((base_asym_algos == NULL) || (base_hash_algos == NULL) ||
+        !tpm_read_key_public(key_handle_str, &key_public) ||
+        ((key_public.objectAttributes & (TPMA_OBJECT_RESTRICTED | TPMA_OBJECT_SIGN_ENCRYPT)) !=
+         TPMA_OBJECT_SIGN_ENCRYPT)) {
+        return false;
+    }
+    if (key_public.type == TPM2_ALG_ECC) {
+        const TPMT_ECC_SCHEME *scheme = &key_public.parameters.eccDetail.scheme;
+
+        if (scheme->scheme == TPM2_ALG_ECDSA) {
+            hash = scheme->details.ecdsa.hashAlg;
+        } else if (scheme->scheme != TPM2_ALG_NULL) {
+            return false;
+        }
+        *base_asym_algos = ecdsa;
+    } else if (key_public.type == TPM2_ALG_RSA) {
+        const TPMT_RSA_SCHEME *scheme = &key_public.parameters.rsaDetail.scheme;
+        uint32_t rsassa;
+        uint32_t rsapss;
+
+        switch (key_public.parameters.rsaDetail.keyBits) {
+        case 2048:
+            rsassa = SPDM_ALGORITHMS_BASE_ASYM_ALGO_TPM_ALG_RSASSA_2048;
+            rsapss = SPDM_ALGORITHMS_BASE_ASYM_ALGO_TPM_ALG_RSAPSS_2048;
+            break;
+        case 3072:
+            rsassa = SPDM_ALGORITHMS_BASE_ASYM_ALGO_TPM_ALG_RSASSA_3072;
+            rsapss = SPDM_ALGORITHMS_BASE_ASYM_ALGO_TPM_ALG_RSAPSS_3072;
+            break;
+        case 4096:
+            rsassa = SPDM_ALGORITHMS_BASE_ASYM_ALGO_TPM_ALG_RSASSA_4096;
+            rsapss = SPDM_ALGORITHMS_BASE_ASYM_ALGO_TPM_ALG_RSAPSS_4096;
+            break;
+        default:
+            return false;
+        }
+        if (scheme->scheme == TPM2_ALG_RSASSA) {
+            hash = scheme->details.rsassa.hashAlg;
+            *base_asym_algos = rsassa;
+        } else if (scheme->scheme == TPM2_ALG_RSAPSS) {
+            hash = scheme->details.rsapss.hashAlg;
+            *base_asym_algos = rsapss;
+        } else if (scheme->scheme == TPM2_ALG_NULL) {
+            *base_asym_algos = rsassa | rsapss;
+        } else {
+            return false;
+        }
+    } else {
+        return false;
+    }
+    *base_hash_algos = hash == TPM2_ALG_NULL ? UINT32_MAX : map_tpm_hash_to_base_hash(hash);
+    return *base_hash_algos != 0;
+}
+
 static uint32_t map_tpm_hash_to_base_hash(TPMI_ALG_HASH tpm_hash)
 {
     switch (tpm_hash) {
@@ -593,12 +1057,21 @@ static uint32_t map_tpm_hash_to_base_hash(TPMI_ALG_HASH tpm_hash)
         return SPDM_ALGORITHMS_BASE_HASH_ALGO_TPM_ALG_SHA_384;
     case TPM2_ALG_SHA512:
         return SPDM_ALGORITHMS_BASE_HASH_ALGO_TPM_ALG_SHA_512;
+    case TPM2_ALG_SHA3_256:
+        return SPDM_ALGORITHMS_BASE_HASH_ALGO_TPM_ALG_SHA3_256;
+    case TPM2_ALG_SHA3_384:
+        return SPDM_ALGORITHMS_BASE_HASH_ALGO_TPM_ALG_SHA3_384;
+    case TPM2_ALG_SHA3_512:
+        return SPDM_ALGORITHMS_BASE_HASH_ALGO_TPM_ALG_SHA3_512;
     case TPM2_ALG_SM3_256:
         return SPDM_ALGORITHMS_BASE_HASH_ALGO_TPM_ALG_SM3_256;
     default:
         return 0;
     }
 }
+
+static bool tpm_ecdsa_raw_signature(const TPMT_SIGNATURE *sig, size_t half_size,
+                                    uint8_t *raw, size_t raw_capacity);
 
 bool libspdm_tpm_verify_quote(
     const void *pub_key_context,
@@ -617,7 +1090,9 @@ bool libspdm_tpm_verify_quote(
     size_t attest_offset = 0;
     uint8_t hash_digest[64];
     size_t hash_size = 0;
-    uint8_t raw_sig[64];
+    uint8_t raw_sig[132];
+    size_t ecdsa_half_size;
+    size_t ecdsa_sig_size;
 
     if (pub_key_context == NULL || quote_buffer == NULL || quote_buffer_size == 0) {
         return false;
@@ -718,24 +1193,21 @@ bool libspdm_tpm_verify_quote(
      * Use spdm_version=0 so libspdm_asym_verify_hash verifies raw message_hash
      * directly without prepending the SPDM 1.2 signing context prefix. */
     if (sig.sigAlg == TPM2_ALG_ECDSA) {
-        memset(raw_sig, 0, sizeof(raw_sig));
-        if (sig.signature.ecdsa.signatureR.size <= 32) {
-            memcpy(raw_sig + 32 - sig.signature.ecdsa.signatureR.size,
-                   sig.signature.ecdsa.signatureR.buffer,
-                   sig.signature.ecdsa.signatureR.size);
-        } else if (sig.signature.ecdsa.signatureR.size == 33 && sig.signature.ecdsa.signatureR.buffer[0] == 0) {
-            memcpy(raw_sig, sig.signature.ecdsa.signatureR.buffer + 1, 32);
-        } else {
+        switch (base_asym_algo) {
+        case SPDM_ALGORITHMS_BASE_ASYM_ALGO_TPM_ALG_ECDSA_ECC_NIST_P256:
+            ecdsa_half_size = 32;
+            break;
+        case SPDM_ALGORITHMS_BASE_ASYM_ALGO_TPM_ALG_ECDSA_ECC_NIST_P384:
+            ecdsa_half_size = 48;
+            break;
+        case SPDM_ALGORITHMS_BASE_ASYM_ALGO_TPM_ALG_ECDSA_ECC_NIST_P521:
+            ecdsa_half_size = 66;
+            break;
+        default:
             return false;
         }
-
-        if (sig.signature.ecdsa.signatureS.size <= 32) {
-            memcpy(raw_sig + 64 - sig.signature.ecdsa.signatureS.size,
-                   sig.signature.ecdsa.signatureS.buffer,
-                   sig.signature.ecdsa.signatureS.size);
-        } else if (sig.signature.ecdsa.signatureS.size == 33 && sig.signature.ecdsa.signatureS.buffer[0] == 0) {
-            memcpy(raw_sig + 32, sig.signature.ecdsa.signatureS.buffer + 1, 32);
-        } else {
+        ecdsa_sig_size = 2 * ecdsa_half_size;
+        if (!tpm_ecdsa_raw_signature(&sig, ecdsa_half_size, raw_sig, sizeof(raw_sig))) {
             return false;
         }
 
@@ -744,7 +1216,7 @@ bool libspdm_tpm_verify_quote(
             base_asym_algo, base_hash,
             (void *)(size_t)pub_key_context,
             hash_digest, hash_size,
-            raw_sig, sizeof(raw_sig));
+            raw_sig, ecdsa_sig_size);
     } else if (sig.sigAlg == TPM2_ALG_RSASSA || sig.sigAlg == TPM2_ALG_RSAPSS) {
         return libspdm_asym_verify_hash(
             0, 0,
@@ -756,4 +1228,377 @@ bool libspdm_tpm_verify_quote(
     }
 
     return false;
+}
+
+/**
+ * PCR snapshot, strict Quote verification and the Quote OpaqueData element
+ **/
+
+#define LIBSPDM_TPM_PCR_READ_RETRIES 4
+
+static bool tpm_pcr_bank(uint32_t meas_hash_algo, TPMI_ALG_HASH *bank, size_t *digest_size)
+{
+    /* Unlike map_spdm_meas_hash_to_tpm, SHA-3 has no SHA-2 alias: a PCR snapshot or Quote
+     * must use the exact negotiated bank. */
+    switch (meas_hash_algo) {
+    case SPDM_ALGORITHMS_MEASUREMENT_HASH_ALGO_TPM_ALG_SHA_256:
+        *bank = TPM2_ALG_SHA256;
+        *digest_size = 32;
+        return true;
+    case SPDM_ALGORITHMS_MEASUREMENT_HASH_ALGO_TPM_ALG_SHA_384:
+        *bank = TPM2_ALG_SHA384;
+        *digest_size = 48;
+        return true;
+    case SPDM_ALGORITHMS_MEASUREMENT_HASH_ALGO_TPM_ALG_SHA_512:
+        *bank = TPM2_ALG_SHA512;
+        *digest_size = 64;
+        return true;
+    case SPDM_ALGORITHMS_MEASUREMENT_HASH_ALGO_TPM_ALG_SM3_256:
+        *bank = TPM2_ALG_SM3_256;
+        *digest_size = 32;
+        return true;
+    default:
+        return false;
+    }
+}
+
+/* Strictly ascending PCR list -> 3-byte PCR select bitmap. */
+static bool tpm_pcr_bitmap(const uint8_t *pcr_indices, size_t pcr_count, uint8_t bitmap[3])
+{
+    size_t i;
+
+    if ((pcr_indices == NULL) || (pcr_count == 0)) {
+        return false;
+    }
+    memset(bitmap, 0, 3);
+    for (i = 0; i < pcr_count; i++) {
+        if ((pcr_indices[i] >= LIBSPDM_TPM_PCR_MAX) ||
+            ((i > 0) && (pcr_indices[i] <= pcr_indices[i - 1]))) {
+            return false;
+        }
+        bitmap[pcr_indices[i] / 8] |= (uint8_t)(1 << (pcr_indices[i] % 8));
+    }
+    return true;
+}
+
+bool libspdm_tpm_read_pcrs(uint32_t hash_algo, const uint8_t *pcr_indices, size_t pcr_count,
+                           void *pcr_values, size_t *pcr_values_size)
+{
+    TSS2_RC rc;
+    TSS2_TCTI_CONTEXT *tcti = NULL;
+    ESYS_CONTEXT *esys = NULL;
+    TPMI_ALG_HASH bank;
+    size_t digest_size;
+    size_t required_size;
+    uint8_t wanted[3];
+    uint8_t remaining[3];
+    TPML_PCR_SELECTION selection;
+    TPML_PCR_SELECTION *selection_out;
+    TPML_DIGEST *digests;
+    UINT32 update_counter;
+    UINT32 first_counter;
+    size_t attempt;
+    size_t pos;
+    size_t d;
+    uint8_t pcr;
+    bool first;
+    bool restart;
+    bool result;
+
+    if ((pcr_values_size == NULL) || !tpm_pcr_bank(hash_algo, &bank, &digest_size) ||
+        !tpm_pcr_bitmap(pcr_indices, pcr_count, wanted)) {
+        return false;
+    }
+    required_size = pcr_count * digest_size;
+    if ((pcr_values == NULL) || (*pcr_values_size < required_size)) {
+        *pcr_values_size = required_size;
+        return false;
+    }
+
+    if (Tss2_TctiLdr_Initialize(getenv("TPM2TOOLS_TCTI"), &tcti) != TSS2_RC_SUCCESS) {
+        return false;
+    }
+    if (Esys_Initialize(&esys, tcti, NULL) != TSS2_RC_SUCCESS) {
+        Tss2_TctiLdr_Finalize(&tcti);
+        return false;
+    }
+
+    result = false;
+    for (attempt = 0; (attempt < LIBSPDM_TPM_PCR_READ_RETRIES) && !result; attempt++) {
+        memcpy(remaining, wanted, sizeof(remaining));
+        first = true;
+        first_counter = 0;
+        restart = false;
+        while ((remaining[0] | remaining[1] | remaining[2]) != 0) {
+            memset(&selection, 0, sizeof(selection));
+            selection.count = 1;
+            selection.pcrSelections[0].hash = bank;
+            selection.pcrSelections[0].sizeofSelect = 3;
+            memcpy(selection.pcrSelections[0].pcrSelect, remaining, sizeof(remaining));
+            selection_out = NULL;
+            digests = NULL;
+            rc = Esys_PCR_Read(esys, ESYS_TR_NONE, ESYS_TR_NONE, ESYS_TR_NONE, &selection,
+                               &update_counter, &selection_out, &digests);
+            if (rc != TSS2_RC_SUCCESS) {
+                Esys_Free(selection_out);
+                Esys_Free(digests);
+                goto out;
+            }
+            if (first) {
+                first_counter = update_counter;
+                first = false;
+            } else if (update_counter != first_counter) {
+                /* A PCR was extended between the reads: start over for one snapshot. */
+                restart = true;
+            }
+            d = 0;
+            if (!restart && (selection_out->count == 1) &&
+                (selection_out->pcrSelections[0].hash == bank)) {
+                for (pcr = 0; pcr < LIBSPDM_TPM_PCR_MAX; pcr++) {
+                    if ((selection_out->pcrSelections[0].sizeofSelect <= pcr / 8) ||
+                        ((selection_out->pcrSelections[0].pcrSelect[pcr / 8] &
+                          (1 << (pcr % 8))) == 0)) {
+                        continue;
+                    }
+                    if ((d >= digests->count) || (digests->digests[d].size != digest_size) ||
+                        ((remaining[pcr / 8] & (1 << (pcr % 8))) == 0)) {
+                        d = 0;
+                        break;
+                    }
+                    for (pos = 0; pcr_indices[pos] != pcr; pos++) {
+                    }
+                    memcpy((uint8_t *)pcr_values + pos * digest_size,
+                           digests->digests[d].buffer, digest_size);
+                    remaining[pcr / 8] &= (uint8_t) ~(1 << (pcr % 8));
+                    d++;
+                }
+            }
+            Esys_Free(selection_out);
+            Esys_Free(digests);
+            if (restart) {
+                break;
+            }
+            if (d == 0) {
+                /* No progress: the bank or a PCR is not allocated. */
+                goto out;
+            }
+        }
+        result = !restart;
+    }
+    if (result) {
+        *pcr_values_size = required_size;
+    }
+
+out:
+    Esys_Finalize(&esys);
+    Tss2_TctiLdr_Finalize(&tcti);
+    return result;
+}
+
+/* ECDSA r||s, each left-padded to the curve size. */
+static bool tpm_ecdsa_raw_signature(const TPMT_SIGNATURE *sig, size_t half_size,
+                                    uint8_t *raw, size_t raw_capacity)
+{
+    const TPM2B_ECC_PARAMETER *part[2] = {&sig->signature.ecdsa.signatureR,
+                                          &sig->signature.ecdsa.signatureS};
+    const uint8_t *value;
+    size_t size;
+    size_t i;
+
+    if (raw_capacity < 2 * half_size) {
+        return false;
+    }
+    memset(raw, 0, 2 * half_size);
+    for (i = 0; i < 2; i++) {
+        value = part[i]->buffer;
+        size = part[i]->size;
+        while ((size > half_size) && (value[0] == 0)) {
+            value++;
+            size--;
+        }
+        if (size > half_size) {
+            return false;
+        }
+        memcpy(raw + i * half_size + (half_size - size), value, size);
+    }
+    return true;
+}
+
+bool libspdm_tpm_verify_quote_pcrs(
+    const void *pub_key_context,
+    const void *quote_buffer,
+    size_t quote_buffer_size,
+    const uint8_t *expected_nonce,
+    size_t expected_nonce_size,
+    uint32_t pcr_hash_algo,
+    const uint8_t *pcr_indices,
+    size_t pcr_count,
+    const void *pcr_values,
+    size_t pcr_values_size)
+{
+    TPM2B_ATTEST attest;
+    TPMS_ATTEST tpms_attest;
+    TPMT_SIGNATURE sig;
+    size_t offset;
+    size_t attest_offset;
+    TPMI_ALG_HASH bank;
+    size_t digest_size;
+    uint8_t bitmap[3];
+    const TPMS_PCR_SELECTION *quoted;
+    uint32_t base_hash;
+    size_t hash_size;
+    uint8_t attest_hash[LIBSPDM_MAX_HASH_SIZE];
+    uint8_t pcr_digest[LIBSPDM_MAX_HASH_SIZE];
+    uint8_t raw_sig[132];
+    const uint8_t *raw_sig_ptr;
+    size_t sig_size;
+    EVP_PKEY *pkey;
+    int bits;
+    char group[32];
+    uint32_t asym;
+    size_t i;
+
+    raw_sig_ptr = NULL;
+    asym = 0;
+
+    if ((pub_key_context == NULL) || (quote_buffer == NULL) || (quote_buffer_size == 0) ||
+        (expected_nonce == NULL) || (expected_nonce_size == 0) ||
+        (expected_nonce_size > sizeof(tpms_attest.extraData.buffer)) || (pcr_values == NULL) ||
+        !tpm_pcr_bank(pcr_hash_algo, &bank, &digest_size) ||
+        !tpm_pcr_bitmap(pcr_indices, pcr_count, bitmap) ||
+        (pcr_values_size != pcr_count * digest_size)) {
+        return false;
+    }
+
+    /* MU(TPM2B_ATTEST) || MU(TPMT_SIGNATURE), nothing else. */
+    offset = 0;
+    if ((Tss2_MU_TPM2B_ATTEST_Unmarshal(quote_buffer, quote_buffer_size, &offset,
+                                        &attest) != TSS2_RC_SUCCESS) ||
+        (Tss2_MU_TPMT_SIGNATURE_Unmarshal(quote_buffer, quote_buffer_size, &offset,
+                                          &sig) != TSS2_RC_SUCCESS) ||
+        (offset != quote_buffer_size)) {
+        return false;
+    }
+    attest_offset = 0;
+    if ((Tss2_MU_TPMS_ATTEST_Unmarshal(attest.attestationData, attest.size, &attest_offset,
+                                       &tpms_attest) != TSS2_RC_SUCCESS) ||
+        (attest_offset != attest.size)) {
+        return false;
+    }
+    if ((tpms_attest.magic != TPM2_GENERATED_VALUE) ||
+        (tpms_attest.type != TPM2_ST_ATTEST_QUOTE)) {
+        return false;
+    }
+
+    /* Freshness */
+    if ((tpms_attest.extraData.size != expected_nonce_size) ||
+        !libspdm_consttime_is_mem_equal(tpms_attest.extraData.buffer, expected_nonce,
+                                        expected_nonce_size)) {
+        return false;
+    }
+
+    /* Exactly the expected PCRs of the expected bank */
+    if (tpms_attest.attested.quote.pcrSelect.count != 1) {
+        return false;
+    }
+    quoted = &tpms_attest.attested.quote.pcrSelect.pcrSelections[0];
+    if ((quoted->hash != bank) || (quoted->sizeofSelect < 3)) {
+        return false;
+    }
+    for (i = 0; i < quoted->sizeofSelect; i++) {
+        if (quoted->pcrSelect[i] != (i < 3 ? bitmap[i] : 0)) {
+            return false;
+        }
+    }
+
+    if (sig.sigAlg == TPM2_ALG_ECDSA) {
+        base_hash = map_tpm_hash_to_base_hash(sig.signature.ecdsa.hash);
+    } else if (sig.sigAlg == TPM2_ALG_RSASSA) {
+        base_hash = map_tpm_hash_to_base_hash(sig.signature.rsassa.hash);
+    } else if (sig.sigAlg == TPM2_ALG_RSAPSS) {
+        base_hash = map_tpm_hash_to_base_hash(sig.signature.rsapss.hash);
+    } else {
+        return false;
+    }
+    hash_size = libspdm_get_hash_size(base_hash);
+    if ((hash_size == 0) || (hash_size > sizeof(attest_hash))) {
+        return false;
+    }
+
+    /* pcrDigest = H_sign(PCR values in selection order) */
+    if ((tpms_attest.attested.quote.pcrDigest.size != hash_size) ||
+        !libspdm_hash_all(base_hash, pcr_values, pcr_values_size, pcr_digest) ||
+        !libspdm_consttime_is_mem_equal(tpms_attest.attested.quote.pcrDigest.buffer,
+                                        pcr_digest, hash_size)) {
+        return false;
+    }
+
+    if (!libspdm_hash_all(base_hash, attest.attestationData, attest.size, attest_hash)) {
+        return false;
+    }
+
+    /* The asymmetric algorithm follows the Quote key, not the SPDM negotiation. */
+    pkey = ((const libspdm_key_context *)pub_key_context)->evp_pkey;
+    if (pkey == NULL) {
+        return false;
+    }
+    if (sig.sigAlg == TPM2_ALG_ECDSA) {
+        if ((EVP_PKEY_get_base_id(pkey) != EVP_PKEY_EC) ||
+            (EVP_PKEY_get_group_name(pkey, group, sizeof(group), NULL) != 1)) {
+            return false;
+        }
+        /* The NIST curve by its group: another curve of the same size is not one of them. */
+        if (strcmp(group, "prime256v1") == 0) {
+            asym = SPDM_ALGORITHMS_BASE_ASYM_ALGO_TPM_ALG_ECDSA_ECC_NIST_P256;
+        } else if (strcmp(group, "secp384r1") == 0) {
+            asym = SPDM_ALGORITHMS_BASE_ASYM_ALGO_TPM_ALG_ECDSA_ECC_NIST_P384;
+        } else if (strcmp(group, "secp521r1") == 0) {
+            asym = SPDM_ALGORITHMS_BASE_ASYM_ALGO_TPM_ALG_ECDSA_ECC_NIST_P521;
+        } else {
+            return false;
+        }
+        bits = EVP_PKEY_get_bits(pkey);
+        sig_size = 2 * (size_t)((bits + 7) / 8);
+        if (!tpm_ecdsa_raw_signature(&sig, sig_size / 2, raw_sig, sizeof(raw_sig))) {
+            return false;
+        }
+    } else {
+        if ((EVP_PKEY_get_base_id(pkey) != EVP_PKEY_RSA) &&
+            (EVP_PKEY_id(pkey) != EVP_PKEY_RSA_PSS)) {
+            return false;
+        }
+        bits = EVP_PKEY_get_bits(pkey);
+        if (bits == 2048) {
+            asym = (sig.sigAlg == TPM2_ALG_RSAPSS) ?
+                   SPDM_ALGORITHMS_BASE_ASYM_ALGO_TPM_ALG_RSAPSS_2048 :
+                   SPDM_ALGORITHMS_BASE_ASYM_ALGO_TPM_ALG_RSASSA_2048;
+        } else if (bits == 3072) {
+            asym = (sig.sigAlg == TPM2_ALG_RSAPSS) ?
+                   SPDM_ALGORITHMS_BASE_ASYM_ALGO_TPM_ALG_RSAPSS_3072 :
+                   SPDM_ALGORITHMS_BASE_ASYM_ALGO_TPM_ALG_RSASSA_3072;
+        } else if (bits == 4096) {
+            asym = (sig.sigAlg == TPM2_ALG_RSAPSS) ?
+                   SPDM_ALGORITHMS_BASE_ASYM_ALGO_TPM_ALG_RSAPSS_4096 :
+                   SPDM_ALGORITHMS_BASE_ASYM_ALGO_TPM_ALG_RSASSA_4096;
+        } else {
+            return false;
+        }
+        if (sig.sigAlg == TPM2_ALG_RSAPSS) {
+            raw_sig_ptr = sig.signature.rsapss.sig.buffer;
+            sig_size = sig.signature.rsapss.sig.size;
+        } else {
+            raw_sig_ptr = sig.signature.rsassa.sig.buffer;
+            sig_size = sig.signature.rsassa.sig.size;
+        }
+    }
+
+    /* Quote algorithms are independent of SPDM negotiation, but must be enabled locally. */
+    if (libspdm_get_asym_signature_size(asym) == 0) {
+        return false;
+    }
+    /* spdm_version 0: verify the raw digest, without the SPDM signing context. */
+    return libspdm_asym_verify_hash(0, 0, asym, base_hash, (void *)(size_t)pub_key_context,
+                                    attest_hash, hash_size,
+                                    (sig.sigAlg == TPM2_ALG_ECDSA) ? raw_sig : raw_sig_ptr,
+                                    sig_size);
 }
