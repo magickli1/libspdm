@@ -32,7 +32,7 @@
  * libspdm_get_measurement_collection_opaque_buffer(). The collector writes directly into the
  * response after declaring the final measurement record size. When 0, OpaqueData comes
  * only from libspdm_measurement_opaque_data(). It requires LIBSPDM_ENABLE_CAPABILITY_MEAS_CAP and
- * defaults to 1 when LIBSPDM_TPM_SUPPORT is enabled. */
+ * defaults to 1 when LIBSPDM_TPM_SUPPORT and MEAS_CAP are both enabled. */
 #ifndef LIBSPDM_MEAS_COLLECTION_OPAQUE_SUPPORT
 #if defined(LIBSPDM_TPM_SUPPORT) && LIBSPDM_TPM_SUPPORT && LIBSPDM_ENABLE_CAPABILITY_MEAS_CAP
 #define LIBSPDM_MEAS_COLLECTION_OPAQUE_SUPPORT 1

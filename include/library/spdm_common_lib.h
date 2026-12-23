@@ -966,8 +966,8 @@ void libspdm_get_peer_cert_chain_data(void *spdm_context,
  *                     is too small for an available hash, receives the required size.
  *
  * @retval true   The hash is returned.
- * @retval false  Invalid parameters, unavailable chain hash or verification key, or insufficient
- *                hash buffer capacity.
+ * @retval false  Invalid parameters, including a NULL spdm_context, unavailable chain hash or
+ *                verification key, or insufficient hash buffer capacity.
  **/
 bool libspdm_get_peer_used_cert_chain_hash(void *spdm_context, uint8_t slot_id,
                                            void *hash, size_t *hash_size);
@@ -985,8 +985,9 @@ bool libspdm_get_peer_used_cert_chain_hash(void *spdm_context, uint8_t slot_id,
  * @param  trust_anchor_size       A buffer to hold the size of the trust anchor, if not NULL.
  *
  * @retval true   The root check succeeds.
- * @retval false  The root does not match, no root certificate is provisioned, no BaseHashAlgo is
- *                negotiated, or the buffer is too short for the header and the root hash.
+ * @retval false  A NULL spdm_context or certificate buffer, the root does not match, no root
+ *                certificate is provisioned, no BaseHashAlgo is negotiated, or the buffer is too
+ *                short for the header and the root hash.
  **/
 bool libspdm_verify_peer_cert_chain_authority(void *spdm_context,
                                               const void *cert_chain_buffer,
@@ -1258,7 +1259,8 @@ typedef void (*libspdm_meas_log_reset_callback_func)(
  * @param  measurement_record_size  Final size of the measurement record in bytes.
  * @param  capacity      Non-NULL pointer receiving the buffer size in bytes, or 0.
  *
- * @return The buffer, or NULL if unavailable, no space remains, or the record size is invalid.
+ * @return The buffer, or NULL if spdm_context or capacity is NULL, the call is unavailable,
+ *         no space remains, or the record size is invalid.
  **/
 void *libspdm_get_measurement_collection_opaque_buffer(void *spdm_context,
                                                        size_t measurement_record_size,
@@ -1271,8 +1273,9 @@ void *libspdm_get_measurement_collection_opaque_buffer(void *spdm_context,
  * @param  size          Size in bytes. 0 withdraws the OpaqueData.
  *
  * @retval LIBSPDM_STATUS_SUCCESS            The size was committed.
- * @retval LIBSPDM_STATUS_INVALID_STATE_LOCAL Not inside libspdm_measurement_collection(), or
- *                                           no buffer reserved for a non-zero size.
+ * @retval LIBSPDM_STATUS_INVALID_STATE_LOCAL spdm_context is NULL, the call is not inside
+ *                                           libspdm_measurement_collection(), or no buffer
+ *                                           was reserved for a non-zero size.
  * @retval LIBSPDM_STATUS_BUFFER_TOO_SMALL   size exceeds the buffer capacity.
  **/
 libspdm_return_t libspdm_set_measurement_collection_opaque_size(void *spdm_context, size_t size);

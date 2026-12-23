@@ -81,3 +81,31 @@ jobs:
       - name: Run TPM Standalone Offline Validation Tests
         run: |
           ./build_${{ matrix.target }}/bin/test_spdm_tpm
+
+      - name: Run TPM Tests without Quote evidence
+        if: matrix.target == 'Debug'
+        run: |
+          cmake -B build_tpm_no_iak \
+            -DARCH=x64 \
+            -DTOOLCHAIN=GCC \
+            -DTARGET=Debug \
+            -DCRYPTO=openssl \
+            -DDEVICE=tpm \
+            -DLIBSPDM_TPM_SUPPORT=ON \
+            -DLIBSPDM_TPM_IAK_SLOT_ID=NONE
+          make -C build_tpm_no_iak -j$(nproc) test_spdm_tpm
+          ./unit_test/test_spdm_tpm/run_tpm_test.sh ./build_tpm_no_iak/bin/test_spdm_tpm
+
+      - name: Run TPM Tests without measurement OpaqueData collection
+        if: matrix.target == 'Debug'
+        run: |
+          cmake -B build_tpm_opaque_off \
+            -DARCH=x64 \
+            -DTOOLCHAIN=GCC \
+            -DTARGET=Debug \
+            -DCRYPTO=openssl \
+            -DDEVICE=tpm \
+            -DLIBSPDM_TPM_SUPPORT=ON \
+            -DLIBSPDM_MEAS_COLLECTION_OPAQUE_SUPPORT=OFF
+          make -C build_tpm_opaque_off -j$(nproc) test_spdm_tpm
+          ./unit_test/test_spdm_tpm/run_tpm_test.sh ./build_tpm_opaque_off/bin/test_spdm_tpm

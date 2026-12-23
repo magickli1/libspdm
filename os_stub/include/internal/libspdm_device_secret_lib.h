@@ -261,6 +261,30 @@ uint8_t libspdm_get_key_pair_id_by_slot(uint32_t base_asym_algo, uint32_t pqc_as
                                         uint8_t slot_id);
 #endif
 
+#if LIBSPDM_TPM_SUPPORT
+/* Key type (SPDM_KEY_PAIR_ASYM_ALGO_CAP_*) of a supported RSA or NIST EC BaseAsymAlgo, or 0. */
+uint32_t libspdm_tpm_get_key_pair_algorithm(uint32_t asym);
+/* KeyPairID is local to an endpoint, not a certificate SlotID.
+ * A zero base_asym_algo locates only the Quote-only IAK, independent of SPDM negotiation. */
+uint8_t libspdm_tpm_get_key_pair_id_by_slot(bool requester, uint32_t base_asym_algo,
+                                            uint32_t pqc_asym_algo, uint8_t slot_id);
+const void *libspdm_tpm_get_signing_key_handle(bool requester, uint8_t key_pair_id);
+/* Ensure at least one signing key retains slot 0 after applying the requested mask.
+ * Used by SET_KEY_PAIR_INFO under CERT_CAP. */
+bool libspdm_tpm_cert_cap_preserves_slot0(const bool *quote_only, const uint8_t *current_slot_masks,
+                                          uint8_t count, uint8_t change_index,
+                                          uint8_t requested_slot_mask);
+uint8_t libspdm_tpm_get_responder_auth_key_pair_id(uint8_t slot_id, uint32_t base_hash_algo,
+                                                   uint32_t base_asym_algo);
+/* Return a signing KeyPairID only when the SPDM certificate chain matches the slot key. */
+uint8_t libspdm_tpm_get_certified_responder_key_pair_id(uint8_t slot_id, uint32_t base_hash_algo,
+                                                        uint32_t base_asym_algo,
+                                                        const void *chain, size_t chain_size);
+/* Enable TPM Quote OpaqueData in signed MEASUREMENTS for this context once the IAK slot
+ * is published. The setting is off by default and does not affect other contexts. */
+void libspdm_tpm_set_quote_support(void *spdm_context, bool enable);
+#endif
+
 /* External*/
 
 bool libspdm_read_input_file(const char *file_name, void **file_data,

@@ -463,8 +463,8 @@ available hash, receives the required size.
 - A certificate chain retained after `LIBSPDM_STATUS_VERIF_NO_AUTHORITY` can also have a recorded
   hash. Use `libspdm_verify_peer_cert_chain_authority()` to check the chain against provisioned
   roots.
-- Returns false for invalid parameters, an unavailable chain hash or verification key, or
-  insufficient hash buffer capacity.
+- Returns false for invalid parameters, including a NULL `spdm_context`, an unavailable chain
+  hash or verification key, or insufficient hash buffer capacity.
 <br/><br/>
 
 ---
@@ -497,8 +497,9 @@ If not NULL, receives the size, in bytes, of that root certificate.
   verifier can apply the same trust anchors.
 - It checks only the root. Chain integrity, the leaf certificate and the certificate model are
   the caller's to verify.
-- Returns false if no root certificate is provisioned, no BaseHashAlgo is negotiated, or
-  `cert_chain_buffer` is too short to hold the `spdm_cert_chain_t` header and the root hash.
+- Returns false if `spdm_context` or `cert_chain_buffer` is NULL, no root certificate is
+  provisioned, no BaseHashAlgo is negotiated, or `cert_chain_buffer` is too short to hold the
+  `spdm_cert_chain_t` header and the root hash.
 <br/><br/>
 
 ---
@@ -523,9 +524,9 @@ The final size, in bytes, of the measurement record. Use zero for a total-number
 Non-NULL pointer receiving the size, in bytes, of the buffer, at most `SPDM_MAX_OPAQUE_DATA_SIZE`.
 
 ### Details
-Only valid while the Responder is inside `libspdm_measurement_collection()`. Elsewhere, or if
-the record size is invalid or leaves no room for OpaqueData, it returns NULL and sets `capacity`
-to 0. The capacity is calculated from the remaining response space after the measurement
+Only valid while the Responder is inside `libspdm_measurement_collection()`. If `spdm_context`
+or `capacity` is NULL, the call is made elsewhere, the record size is invalid, or no room
+remains for OpaqueData, it returns NULL and sets `capacity` to 0 when `capacity` is non-NULL. The capacity is calculated from the remaining response space after the measurement
 record and fixed fields. Repeated successful calls must declare the same record size, and the
 Responder checks it against the actual record size on collection return.
 <br/><br/>
@@ -548,9 +549,9 @@ The SPDM context.
 The size, in bytes, of the OpaqueData. Zero withdraws the previously committed data.
 
 ### Details
-- Returns `LIBSPDM_STATUS_INVALID_STATE_LOCAL` outside `libspdm_measurement_collection()` or
-  when a non-zero size is committed without reserving the buffer, and
-  `LIBSPDM_STATUS_BUFFER_TOO_SMALL` if `size` exceeds the buffer capacity.
+- Returns `LIBSPDM_STATUS_INVALID_STATE_LOCAL` if `spdm_context` is NULL, the call is outside
+  `libspdm_measurement_collection()`, or a non-zero size is committed without reserving the
+  buffer, and `LIBSPDM_STATUS_BUFFER_TOO_SMALL` if `size` exceeds the buffer capacity.
 - The data must be one complete OpaqueDataFmt1 general opaque data table. Once a non-zero size is
   committed, it becomes the response OpaqueData and `libspdm_measurement_opaque_data()` is not
   called.

@@ -1678,8 +1678,8 @@ bool libspdm_rsa_get_public_key_from_x509(const uint8_t *cert, size_t cert_size,
         return false;
     }
 
-    /* Verify key type */
-    if (EVP_PKEY_id(pkey) != EVP_PKEY_RSA) {
+    /* Verify key type. An id-RSASSA-PSS key only verifies RSA-PSS signatures. */
+    if ((EVP_PKEY_id(pkey) != EVP_PKEY_RSA) && (EVP_PKEY_id(pkey) != EVP_PKEY_RSA_PSS)) {
         EVP_PKEY_free(pkey);
         return false;
     }

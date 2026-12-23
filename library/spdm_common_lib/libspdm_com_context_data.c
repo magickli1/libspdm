@@ -3196,6 +3196,12 @@ void libspdm_deinit_context(void *spdm_context)
 
     context = spdm_context;
 
+#if defined(LIBSPDM_TPM_SUPPORT) && LIBSPDM_TPM_SUPPORT && \
+    LIBSPDM_ENABLE_CAPABILITY_GET_KEY_PAIR_INFO_CAP
+    libspdm_zero_mem(context->local_context.local_key_pair_state,
+                     sizeof(context->local_context.local_key_pair_state));
+#endif
+
 #if !(LIBSPDM_RECORD_TRANSCRIPT_DATA_SUPPORT)
     for (slot_index = 0; slot_index < SPDM_MAX_SLOT_COUNT; slot_index++) {
         libspdm_free_peer_leaf_cert_public_key(context, slot_index);

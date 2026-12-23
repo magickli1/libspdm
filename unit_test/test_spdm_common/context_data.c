@@ -5631,7 +5631,7 @@ static void libspdm_test_verify_peer_cert_chain_authority_case93(void **state)
 }
 
 #if LIBSPDM_MEAS_COLLECTION_OPAQUE_SUPPORT
-static void libspdm_test_measurement_collection_opaque_case95(void **state)
+static void libspdm_test_measurement_collection_opaque_case94(void **state)
 {
     libspdm_test_context_t *spdm_test_context = *state;
     libspdm_context_t *spdm_context = spdm_test_context->spdm_context;
@@ -5997,7 +5997,7 @@ int libspdm_common_context_data_test_main(void)
         cmocka_unit_test_setup(libspdm_test_verify_peer_cert_chain_authority_case93,
                                libspdm_unit_test_reset_context),
 #if LIBSPDM_MEAS_COLLECTION_OPAQUE_SUPPORT
-        cmocka_unit_test_setup(libspdm_test_measurement_collection_opaque_case95,
+        cmocka_unit_test_setup(libspdm_test_measurement_collection_opaque_case94,
                                libspdm_unit_test_reset_context),
 #endif
         /* reset_context clears the previous connection peer certificate chain hash */

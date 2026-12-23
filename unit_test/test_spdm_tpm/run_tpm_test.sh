@@ -110,16 +110,46 @@ tpm2_import -C 0x81000000 -G ecc256:ecdsa -i "${RESP_KEY}" -u "${TPM_DIR}/resp.p
 tpm2_flushcontext -t
 tpm2_load -C 0x81000000 -u "${TPM_DIR}/resp.pub" -r "${TPM_DIR}/resp.priv" -c "${TPM_DIR}/resp.ctx"
 tpm2_evictcontrol -C o -c "${TPM_DIR}/resp.ctx" 0x81000021
+# A second persistent handle for the same key exercises inventory deduplication.
+tpm2_evictcontrol -C o -c "${TPM_DIR}/resp.ctx" 0x81000022
 tpm2_flushcontext -t
 
-echo "[INFO] Importing Requester key to 0x81000011..."
-tpm2_import -C 0x81000000 -G ecc256:ecdsa -i "${REQ_KEY}" -u "${TPM_DIR}/req.pub" -r "${TPM_DIR}/req.priv"
-tpm2_flushcontext -t
-tpm2_load -C 0x81000000 -u "${TPM_DIR}/req.pub" -r "${TPM_DIR}/req.priv" -c "${TPM_DIR}/req.ctx"
-tpm2_evictcontrol -C o -c "${TPM_DIR}/req.ctx" 0x81000011
+# A second requester identity exercises per-slot key and NV selection.
+for id in 11 14; do
+    case "$id" in
+        11) key="$REQ_KEY" ;;
+        14) key="${LIBSPDM_ROOT}/unit_test/sample_key/ecp256/end_requester4.key" ;;
+    esac
+    echo "[INFO] Importing Requester key to 0x810000${id}..."
+    tpm2_import -C 0x81000000 -G ecc256:ecdsa -i "$key" -u "${TPM_DIR}/req$id.pub" -r "${TPM_DIR}/req$id.priv"
+    tpm2_flushcontext -t
+    tpm2_load -C 0x81000000 -u "${TPM_DIR}/req$id.pub" -r "${TPM_DIR}/req$id.priv" -c "${TPM_DIR}/req$id.ctx"
+    tpm2_evictcontrol -C o -c "${TPM_DIR}/req$id.ctx" "0x810000${id}"
+    tpm2_flushcontext -t
+done
+
+echo "[INFO] Provisioning restricted IAK 0x81020001..."
+tpm2_createprimary -C e -g sha256 -G ecc256:ecdsa-sha256:null \
+    -a 'fixedtpm|fixedparent|sensitivedataorigin|userwithauth|restricted|sign' \
+    -c "${TPM_DIR}/iak.ctx"
+tpm2_evictcontrol -C o -c "${TPM_DIR}/iak.ctx" 0x81020001
 tpm2_flushcontext -t
 
-echo "[INFO] Provisioning Certificate NV Indices (0x1500021 and 0x1500011)..."
+# Exercise an ECC signing key with a fixed signing hash.
+echo "[INFO] Provisioning ECC signing test key 0x81020004..."
+tpm2_createprimary -C o -g sha256 -G ecc256:ecdsa-sha256:null \
+    -a 'fixedtpm|fixedparent|sensitivedataorigin|userwithauth|sign' -c "${TPM_DIR}/ecc_sign.ctx"
+tpm2_evictcontrol -C o -c "${TPM_DIR}/ecc_sign.ctx" 0x81020004
+tpm2_flushcontext -t
+
+# Exercise an unrestricted RSA signing key with scheme NULL, as in legacy RSA provisioning.
+echo "[INFO] Provisioning RSA signing test key 0x81020005..."
+tpm2_createprimary -C o -g sha256 -G rsa2048:null:null \
+    -a 'fixedtpm|fixedparent|sensitivedataorigin|userwithauth|sign' -c "${TPM_DIR}/rsa_sign.ctx"
+tpm2_evictcontrol -C o -c "${TPM_DIR}/rsa_sign.ctx" 0x81020005
+tpm2_flushcontext -t
+
+echo "[INFO] Provisioning Certificate NV Indices (0x1500021, 0x1500011 and 0x1500014)..."
 RESP_CERT_SIZE=$(stat -c %s "${RESP_CERT}")
 REQ_CERT_SIZE=$(stat -c %s "${REQ_CERT}")
 
@@ -129,13 +159,67 @@ tpm2_nvwrite -C o -i "${RESP_CERT}" 0x1500021
 tpm2_nvdefine -C o -s "${REQ_CERT_SIZE}" -a "ownerread|ownerwrite|authread|authwrite|ppread|ppwrite" 0x1500011
 tpm2_nvwrite -C o -i "${REQ_CERT}" 0x1500011
 
-echo "[INFO] Extending PCRs 0 and 1..."
+REQ_CERT4="${LIBSPDM_ROOT}/unit_test/sample_key/ecp256/bundle_requester.certchain4.der"
+tpm2_nvdefine -C o -s "$(stat -c %s "$REQ_CERT4")" -a "ownerread|ownerwrite|authread|authwrite|ppread|ppwrite" 0x1500014
+tpm2_nvwrite -C o -i "$REQ_CERT4" 0x1500014
+
+# TCG DevID chains store the leaf first and the root in a separate NV index.
+CERT_DIR="${LIBSPDM_ROOT}/unit_test/sample_key/ecp256"
+echo "[INFO] Issuing a test certificate for the restricted IAK public key..."
+tpm2_readpublic -c 0x81020001 -f pem -o "${TPM_DIR}/iak.pub.pem"
+cat > "${TPM_DIR}/iak.ext" <<'EOF'
+basicConstraints=critical,CA:FALSE
+keyUsage=digitalSignature
+subjectKeyIdentifier=hash
+authorityKeyIdentifier=keyid
+certificatePolicies=2.23.133.11.1.1,2.23.133.11.1.3
+EOF
+openssl x509 -new -force_pubkey "${TPM_DIR}/iak.pub.pem" \
+    -subj '/CN=libspdm swtpm IAK' -CA "$CERT_DIR/inter.cert" -CAkey "$CERT_DIR/inter.key" \
+    -set_serial 1001 -days 365 -sha256 -extfile "${TPM_DIR}/iak.ext" \
+    -outform DER -out "${TPM_DIR}/iak.cert.der"
+cat "${TPM_DIR}/iak.cert.der" "$CERT_DIR/inter.cert.der" > "${TPM_DIR}/iak.der"
+cat "$CERT_DIR/end_responder.cert.der" "$CERT_DIR/inter.cert.der" > "${TPM_DIR}/devid.der"
+dd if=/dev/zero bs=1 count=16 status=none >> "${TPM_DIR}/devid.der"
+cat "$CERT_DIR/ca.cert.der" > "${TPM_DIR}/root.der"
+dd if=/dev/zero bs=1 count=16 status=none >> "${TPM_DIR}/root.der"
+for entry in 0x01C90100:iak 0x01C90200:devid 0x1500000:root; do
+    index=${entry%%:*}
+    file="${TPM_DIR}/${entry#*:}.der"
+    tpm2_nvdefine -C o -s "$(stat -c %s "$file")" -a "ownerread|ownerwrite|authread|authwrite" "$index"
+    tpm2_nvwrite -C o -i "$file" "$index"
+done
+
+echo "[INFO] Extending PCRs 0, 1 and 14..."
 tpm2_pcrextend 0:sha256=1111111111111111111111111111111111111111111111111111111111111111
 tpm2_pcrextend 1:sha256=2222222222222222222222222222222222222222222222222222222222222222
+tpm2_pcrextend 14:sha256=3333333333333333333333333333333333333333333333333333333333333333
 
 echo "[INFO] Executing test binary: ${TEST_BIN}..."
 "${TEST_BIN}"
 TEST_STATUS=$?
+
+if [ "${TEST_STATUS}" -eq 0 ]; then
+    echo "[INFO] Re-running identity discovery without the IAK handle..."
+    tpm2_evictcontrol -C o -c 0x81020001
+    LIBSPDM_TPM_TEST_LEGACY_NO_IAK=1 "${TEST_BIN}"
+    TEST_STATUS=$?
+fi
+
+if [ "${TEST_STATUS}" -eq 0 ]; then
+    echo "[INFO] Re-running slot 0 authentication without the slot 1 signing handle..."
+    tpm2_evictcontrol -C o -c 0x81000022
+    LIBSPDM_TPM_TEST_LEGACY_NO_SLOT1=1 "${TEST_BIN}"
+    TEST_STATUS=$?
+fi
+
+if [ "${TEST_STATUS}" -eq 0 ]; then
+    echo "[INFO] Re-running slot 0 signing with only TPM2OPENSSL_TCTI..."
+    unset TPM2TOOLS_TCTI
+    LIBSPDM_TPM_TEST_OPENSSL_TCTI_ONLY=1 "${TEST_BIN}"
+    TEST_STATUS=$?
+    export TPM2TOOLS_TCTI="swtpm:port=${SERVER_PORT}"
+fi
 
 echo "[INFO] Test execution completed with exit code: ${TEST_STATUS}"
 exit ${TEST_STATUS}

@@ -105,6 +105,20 @@ typedef struct {
 #endif
 } libspdm_peer_used_cert_chain_t;
 
+#if defined(LIBSPDM_TPM_SUPPORT) && LIBSPDM_TPM_SUPPORT && \
+    LIBSPDM_ENABLE_CAPABILITY_GET_KEY_PAIR_INFO_CAP
+/* Local key-pair state, indexed by the stable KeyPairID minus one. */
+typedef struct {
+    /* SET_KEY_PAIR_INFO result is valid until read back. */
+    bool update_result_valid;
+    uint8_t update_result_slot_mask;
+    uint16_t update_result_key_usage;
+    /* Preserve KeyUsage when the last certificate slot is removed. */
+    bool saved_key_usage_valid;
+    uint16_t saved_key_usage;
+} libspdm_key_pair_state_t;
+#endif
+
 typedef struct {
     /* Local device info */
     libspdm_device_version_t version;
@@ -120,6 +134,14 @@ typedef struct {
     spdm_key_pair_id_t local_key_pair_id[SPDM_MAX_SLOT_COUNT];
     spdm_certificate_info_t local_cert_info[SPDM_MAX_SLOT_COUNT];
     spdm_key_usage_bit_mask_t local_key_usage_bit_mask[SPDM_MAX_SLOT_COUNT];
+#if defined(LIBSPDM_TPM_SUPPORT) && LIBSPDM_TPM_SUPPORT
+    /* Per-context Quote enablement. Off until the integrator publishes a ready IAK slot. */
+    bool local_tpm_quote_support;
+#endif
+#if defined(LIBSPDM_TPM_SUPPORT) && LIBSPDM_TPM_SUPPORT && \
+    LIBSPDM_ENABLE_CAPABILITY_GET_KEY_PAIR_INFO_CAP
+    libspdm_key_pair_state_t local_key_pair_state[SPDM_MAX_SLOT_COUNT];
+#endif
     /* Local raw public key (slot_id - 0xFF) */
     const void *local_public_key_provision;
     size_t local_public_key_provision_size;
